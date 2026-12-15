@@ -53,6 +53,7 @@ data class XiaolianOrderCreateRequest(
     val reservation: Int,
     val cleanSelfMode: LaundryMode? = null,
     val dryMinutes: Int? = null,
+    val addOns: List<LaundryAddOn> = emptyList(),
 )
 
 /**
@@ -67,13 +68,16 @@ class XiaolianApi(
     private val wBaseUrl: String = DEFAULT_W_BASE_URL,
     private val env: XiaolianDeviceEnv = XiaolianDeviceEnv(),
     private val clock: () -> Long = System::currentTimeMillis,
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(25, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(false)
-        .build(),
+    private val client: OkHttpClient? = null,
 ) {
+    private val httpClient: OkHttpClient by lazy {
+        client ?: OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(25, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
     private val tokenMutex = Mutex()
 
     // ---------------- 1. 登录与账号 ----------------
@@ -293,20 +297,92 @@ class XiaolianApi(
             .put("reservation", reservation)
 
         val data = postAuthed(wBaseUrl, "stu/device/deviceContent", body)
+        val isDryer = deviceType == LaundryDeviceType.DRYER
+        val ddInfo = data.optJSONObject("ddInfo")
+        val dispenserHas = if (ddInfo != null && ddInfo.has("has") && !ddInfo.isNull("has")) {
+            ddInfo.optBoolFlexible("has", true)
+        } else {
+            true
+        }
+        val dispenserDisabled = !dispenserHas || ddInfo?.optBoolFlexible("disabled", false) == true
+        val mustUseDispenser = ddInfo?.optIntFlexible("mustUse", 0) ?: 0
+        val cleanSelfAddOnGroups = if (!dispenserDisabled) {
+            listOfNotNull(ddInfo?.optJSONObject("cleanModesV2")?.let(::parseAddOnGroup))
+        } else emptyList()
+
         val modes = mutableListOf<LaundryMode>()
-        parseModesArray(data.optJSONArray("washModes"), isFold = false, isVariableDry = false, isCleanSelf = false)
-            .let(modes::addAll)
-        parseModesArray(data.optJSONArray("washFoldMode"), isFold = true, isVariableDry = false, isCleanSelf = false)
-            .let(modes::addAll)
-        parseModesArray(data.optJSONArray("dryVariableModes"), isFold = false, isVariableDry = true, isCleanSelf = false)
-            .let(modes::addAll)
+
+        // 官方干衣机接口约定：
+        // - washModes[]（以及 washFoldMode[]）为「自定义温度 + 自选时长」模式（modeTime 为步进分钟，
+        //   minimumModeTime~maximumModeTime 为范围，未返回或为 0 时最大默认 120 分钟）；
+        // - dryVariableModes[] 通常为推荐固定预设（若显式带有效 maximumModeTime 范围同样支持自选时长）。
+        val primaryModes = parseModesArray(
+            array = data.optJSONArray("washModes"),
+            isFold = false,
+            isVariableDry = isDryer,
+            isCleanSelf = false,
+            dispenserDisabled = dispenserDisabled,
+        )
+        if (primaryModes.isNotEmpty()) {
+            modes += primaryModes
+        } else {
+            modes += parseFoldModesArray(
+                array = data.optJSONArray("washFoldMode"),
+                isVariableDry = isDryer,
+                dispenserDisabled = dispenserDisabled,
+            )
+        }
+        modes += parseDryVariableModesArray(data.optJSONArray("dryVariableModes"))
+
+        // 单脱模式支持投放除菌液（type=2）：
+        // 若服务端在单脱模式对象上未单独下发除菌液 ddModes，则复用设备级（ddInfo 或同设备其他洗涤模式）的普通除菌液（type=2, way=1）分组。
+        val resolvedModes = if (!isDryer && !dispenserDisabled) {
+            val deviceDisinfectantGroups = buildList {
+                addAll(parseAddOnGroupsArray(ddInfo?.optJSONArray("ddModes")).filter { it.type == 2 && it.way == 1 })
+                addAll(parseAddOnGroupsArray(ddInfo?.optJSONArray("disinfectModes")).filter { it.type == 2 })
+                addAll(parseAddOnGroupsArray(ddInfo?.optJSONArray("sterilizeModes")).filter { it.type == 2 })
+                ddInfo?.optJSONObject("disinfectModesV2")?.let(::parseAddOnGroup)?.takeIf { it.type == 2 }?.let(::add)
+                addAll(
+                    modes.flatMap { it.addOnGroups }
+                        .filter { it.type == 2 && it.way == 1 && it.items.isNotEmpty() },
+                )
+            }.distinctBy { it.key }
+
+            if (deviceDisinfectantGroups.isNotEmpty()) {
+                modes.map { mode ->
+                    if (isSpinOnlyModeName(mode.name) && mode.addOnGroups.none { it.type == 2 && it.items.isNotEmpty() }) {
+                        mode.copy(
+                            addOnGroups = (mode.addOnGroups + deviceDisinfectantGroups).distinctBy { it.key },
+                        )
+                    } else {
+                        mode
+                    }
+                }
+            } else {
+                modes
+            }
+        } else {
+            modes
+        }
 
         val cleanSelfModes = mutableListOf<LaundryMode>()
         data.optJSONArray("cleanSelfMode")?.let {
-            cleanSelfModes += parseModesArray(it, isFold = false, isVariableDry = false, isCleanSelf = true)
+            cleanSelfModes += parseModesArray(
+                array = it,
+                isFold = false,
+                isVariableDry = false,
+                isCleanSelf = true,
+                dispenserDisabled = dispenserDisabled,
+            )
         }
         data.optJSONObject("cleanSelfMode")?.let { obj ->
-            parseSingleMode(obj, isFold = false, isVariableDry = false, isCleanSelf = true)?.let(cleanSelfModes::add)
+            parseSingleMode(
+                obj = obj,
+                isFold = false,
+                isVariableDry = false,
+                isCleanSelf = true,
+                dispenserDisabled = dispenserDisabled,
+            )?.let(cleanSelfModes::add)
         }
 
         return LaundryDeviceContent(
@@ -314,11 +390,13 @@ class XiaolianApi(
             deviceName = data.optText("deviceName", "name").ifBlank { "${deviceType.label} #$deviceId" },
             deviceType = deviceType,
             reservation = reservation,
-            modes = modes.distinctBy { "${it.id}_${it.isVariableDry}" },
+            modes = resolvedModes.distinctBy { "${it.id}_${it.isVariableDry}" },
             cleanSelfModes = cleanSelfModes,
             verificationCodeStatus = data.optInt("verificationCodeStatus", 0),
             needButton = data.optBoolFlexible("needButton", false),
             location = data.optText("location"),
+            mustUseDispenser = mustUseDispenser,
+            cleanSelfAddOnGroups = cleanSelfAddOnGroups,
         )
     }
 
@@ -331,12 +409,22 @@ class XiaolianApi(
     }
 
     suspend fun generateOrder(req: XiaolianOrderCreateRequest): String {
+        val ddModeIds = JSONArray().apply {
+            req.addOns.forEach { addOn ->
+                put(addOn.id.toLongOrNull() ?: addOn.id)
+            }
+        }
+        val ddActivityIds = JSONArray().apply {
+            req.addOns.mapNotNull { it.activityId.takeIf(String::isNotBlank) }.forEach { actId ->
+                put(actId.toLongOrNull() ?: actId)
+            }
+        }
         val body = JSONObject()
             .put("deviceId", req.deviceId.toLongOrNull() ?: req.deviceId)
             .put("washMode", req.mode.id.toLongOrNull() ?: req.mode.id)
             .put("reservation", req.reservation)
-            .put("ddModes", JSONArray())
-            .put("ddActivityIds", JSONArray())
+            .put("ddModes", ddModeIds)
+            .put("ddActivityIds", ddActivityIds)
             .put("discountList", JSONArray())
 
         if (req.mode.activityId.isNotBlank()) {
@@ -348,13 +436,11 @@ class XiaolianApi(
                 body.put("cleanSelfModeActivityId", clean.activityId.toLongOrNull() ?: clean.activityId)
             }
         }
-        // 干衣专用字段：洗衣、洗鞋绝不传
+        // 干衣专用字段：洗衣、洗鞋绝不传（官方干衣机自定义模式与推荐模式均传 dryTime 与 price）
         if (req.deviceType == LaundryDeviceType.DRYER) {
             val dryMinutes = (req.dryMinutes ?: req.mode.durationMinutes).coerceAtLeast(1)
             body.put("dryTime", dryMinutes)
-            if (req.mode.isVariableDry) {
-                body.put("price", req.mode.priceForDryMinutes(dryMinutes))
-            }
+            body.put("price", req.mode.priceForDryMinutes(dryMinutes))
         }
 
         val data = postAuthed(wBaseUrl, "stu/order/generateOrder", body)
@@ -448,15 +534,37 @@ class XiaolianApi(
 
     suspend fun fetchPaymentChannels(orderId: String): List<LaundryPaymentChannel> {
         val body = JSONObject().put("orderId", orderId.toLongOrNull() ?: orderId)
-        val data = postAuthed(mBaseUrl, "mp/recharge/type/list", body)
-        val arr = data.optJSONArray("rechargeList") ?: return emptyList()
+        val rawData = postAuthedAny(mBaseUrl, "mp/recharge/type/list", body)
+        val arr = when (rawData) {
+            is JSONArray -> rawData
+            is JSONObject -> rawData.optJSONArray("rechargeList")
+                ?: rawData.optJSONArray("list")
+                ?: rawData.optJSONArray("channels")
+            else -> null
+        } ?: return emptyList()
+
         return (0 until arr.length()).mapNotNull { idx ->
             val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
+            val channel = obj.optIntFlexible("channel", obj.optIntFlexible("payChannel", -1))
+            val name = obj.optText("channelName", "name").ifBlank {
+                when (channel) {
+                    1 -> "支付宝"
+                    2 -> "微信支付"
+                    else -> "支付渠道"
+                }
+            }
+            val status = obj.optIntFlexible("status", 1)
+            // 部分版本渠道返回省略 jumpType 时默认为 0（App 原生拉起）
+            val jumpType = if (obj.has("jumpType") && !obj.isNull("jumpType")) {
+                obj.optIntFlexible("jumpType", 0)
+            } else {
+                0
+            }
             LaundryPaymentChannel(
-                channel = obj.optInt("channel", -1),
-                channelName = obj.optText("channelName").ifBlank { "支付渠道" },
-                status = obj.optInt("status", 0),
-                jumpType = obj.optInt("jumpType", -1),
+                channel = channel,
+                channelName = name,
+                status = status,
+                jumpType = jumpType,
             )
         }
     }
@@ -472,18 +580,29 @@ class XiaolianApi(
             .put("storeValueId", "")
             .put("storeValueAmount", 0)
             .put("type", "")
-        val data = postAuthed(mBaseUrl, "mp/funds/recharge", body)
-        val direct = data.optText("fundsId")
-        if (direct.isNotBlank()) return direct
-        val list = data.optJSONArray("fundsIds")
-        val first = list?.opt(0)?.toString()?.takeIf { it.isNotBlank() && it != "null" }
-        return first ?: throw LaundryApiException("创建支付宝资金单失败")
+        val rawData = postAuthedAny(mBaseUrl, "mp/funds/recharge", body)
+        if (rawData is JSONObject) {
+            val direct = rawData.optText("fundsId", "id")
+            if (direct.isNotBlank()) return direct
+            val list = rawData.optJSONArray("fundsIds")
+            val first = list?.opt(0)?.toString()?.trim()?.takeIf { it.isNotBlank() && it != "null" }
+            if (first != null) return first
+        } else if (rawData != null && rawData != JSONObject.NULL) {
+            val primitive = rawData.toString().trim()
+            if (primitive.isNotBlank() && primitive != "null") return primitive
+        }
+        throw LaundryApiException("创建支付宝资金单失败")
     }
 
     suspend fun fetchAlipayReqArgs(fundsId: String): String {
         val body = JSONObject().put("fundsId", fundsId.toLongOrNull() ?: fundsId)
-        val data = postAuthed(mBaseUrl, "mp/aliPay/app/pay/req/args", body)
-        return data.optText("reqArgs").ifBlank { throw LaundryApiException("获取支付宝支付参数失败") }
+        val rawData = postAuthedAny(mBaseUrl, "mp/aliPay/app/pay/req/args", body)
+        val args = when (rawData) {
+            is JSONObject -> rawData.optText("reqArgs", "orderInfo", "payArgs", "args")
+            is String -> rawData.trim()
+            else -> ""
+        }
+        return args.ifBlank { throw LaundryApiException("获取支付宝支付参数失败") }
     }
 
     suspend fun parseAlipayRespResult(
@@ -532,7 +651,13 @@ class XiaolianApi(
         baseUrl: String,
         path: String,
         businessBody: JSONObject,
-    ): JSONObject = tokenMutex.withLock {
+    ): JSONObject = (postAuthedAny(baseUrl, path, businessBody) as? JSONObject) ?: JSONObject()
+
+    private suspend fun postAuthedAny(
+        baseUrl: String,
+        path: String,
+        businessBody: JSONObject,
+    ): Any? = tokenMutex.withLock {
         val currentTokens = store.loadTokens()
         if (!currentTokens.valid) throw LaundrySessionExpiredException("请先登录智慧笑联账号")
 
@@ -546,7 +671,7 @@ class XiaolianApi(
                 store.saveTokens(rotated)
             }
         }
-        envelope.optJSONObject("data") ?: JSONObject()
+        envelope.opt("data")?.takeUnless { it == JSONObject.NULL }
     }
 
     private suspend fun postRaw(
@@ -584,7 +709,7 @@ class XiaolianApi(
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        client.newCall(request).execute().use { response ->
+        httpClient.newCall(request).execute().use { response ->
             val newAccess = response.header("accessToken").orEmpty().trim()
             val newRefresh = response.header("refreshToken").orEmpty().trim()
             val rotatedHeaders = LaundryTokens(accessToken = newAccess, refreshToken = newRefresh)
@@ -622,11 +747,156 @@ class XiaolianApi(
         isFold: Boolean,
         isVariableDry: Boolean,
         isCleanSelf: Boolean,
+        groupName: String = "",
+        dispenserDisabled: Boolean = false,
     ): List<LaundryMode> {
         if (array == null) return emptyList()
         return (0 until array.length()).mapNotNull { idx ->
             val obj = array.optJSONObject(idx) ?: return@mapNotNull null
-            parseSingleMode(obj, isFold, isVariableDry, isCleanSelf)
+            parseSingleMode(obj, isFold, isVariableDry, isCleanSelf, groupName, dispenserDisabled)
+        }
+    }
+
+    /**
+     * 解析 `washFoldMode`：服务端通常返回分组数组 `[{"name":"...","washModes":[...]}]`，
+     * 需要展开内层 `washModes` 并保留分组名称（兼容直接返回模式对象数组的情况）。
+     */
+    private fun parseFoldModesArray(
+        array: JSONArray?,
+        isVariableDry: Boolean = false,
+        dispenserDisabled: Boolean = false,
+    ): List<LaundryMode> {
+        if (array == null) return emptyList()
+        val result = mutableListOf<LaundryMode>()
+        for (idx in 0 until array.length()) {
+            val obj = array.optJSONObject(idx) ?: continue
+            val nested = obj.optJSONArray("washModes")
+            if (nested != null) {
+                val group = obj.optText("name", "groupName", "foldName", "modeName", "title")
+                result += parseModesArray(
+                    array = nested,
+                    isFold = true,
+                    isVariableDry = isVariableDry,
+                    isCleanSelf = false,
+                    groupName = group,
+                    dispenserDisabled = dispenserDisabled,
+                )
+            } else {
+                parseSingleMode(
+                    obj = obj,
+                    isFold = true,
+                    isVariableDry = isVariableDry,
+                    isCleanSelf = false,
+                    dispenserDisabled = dispenserDisabled,
+                )?.let(result::add)
+            }
+        }
+        return result
+    }
+
+    /**
+     * 解析附加投放分组（洗衣液 `type=1`、除菌液/消毒液 `type=2`）。
+     */
+    private fun parseAddOnGroupsArray(array: JSONArray?): List<LaundryAddOnGroup> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).mapNotNull { idx ->
+            val obj = array.optJSONObject(idx) ?: return@mapNotNull null
+            parseAddOnGroup(obj)
+        }
+    }
+
+    private fun parseAddOnGroup(obj: JSONObject): LaundryAddOnGroup? {
+        val type = obj.optIntFlexible("type", 0)
+        val brand = obj.optIntFlexible("brand", 0)
+        val modesArr = obj.optJSONArray("modes") ?: return null
+        val items = (0 until modesArr.length()).mapNotNull { idx ->
+            val itemObj = modesArr.optJSONObject(idx) ?: return@mapNotNull null
+            val id = itemObj.optText("id", "modeId")
+            val name = itemObj.optText("modeName", "name", "title")
+            if (id.isBlank() || name.isBlank()) return@mapNotNull null
+
+            val basePrice = itemObj.optIntFlexible("price", itemObj.optIntFlexible("realPrice", 0)).coerceAtLeast(0)
+            val rawActivityId = itemObj.optText("activityId")
+            val activityIdNum = rawActivityId.toLongOrNull() ?: 0L
+            val activityLimit = itemObj.optIntFlexible("activityLimitTimes", 0)
+            val activityTimes = itemObj.optIntFlexible("activityTimes", 0)
+            val activityActive = activityIdNum > 0L && (activityLimit == 0 || activityTimes < activityLimit)
+            val rawActivityPrice = if (itemObj.has("activityPrice") && !itemObj.isNull("activityPrice")) {
+                itemObj.optIntFlexible("activityPrice", -1)
+            } else -1
+            val effectivePrice = if (activityActive && rawActivityPrice >= 0) rawActivityPrice else basePrice
+            val activeActivityId = if (activityActive && rawActivityPrice >= 0) rawActivityId else ""
+            val orig = itemObj.optIntFlexible("originalPrice", basePrice).coerceAtLeast(effectivePrice)
+
+            val volumeNum = itemObj.optDouble("injectionVolume", Double.NaN)
+            val volumeUnit = itemObj.optText("injectionVolumeUnit").ifBlank { "ml" }
+            val volumeText = if (!volumeNum.isNaN() && volumeNum > 0.0) {
+                val formatted = if (volumeNum % 1.0 == 0.0) volumeNum.toInt().toString() else volumeNum.toString()
+                "$formatted$volumeUnit"
+            } else ""
+
+            val enabled = if (itemObj.has("openStatus") && !itemObj.isNull("openStatus")) {
+                itemObj.optIntFlexible("openStatus", 1) == 1
+            } else {
+                true
+            }
+            val itemType = itemObj.optIntFlexible("type", type)
+            val way = itemObj.optIntFlexible("way", 1)
+            LaundryAddOn(
+                id = id,
+                name = name,
+                priceCents = effectivePrice,
+                originalPriceCents = orig,
+                activityId = activeActivityId,
+                type = itemType,
+                way = way,
+                volumeText = volumeText,
+                label = itemObj.optText("label", "desc", "description"),
+                enabled = enabled,
+            )
+        }
+        if (items.isEmpty()) return null
+        val way = items.firstOrNull()?.way ?: 1
+        val baseTitle = when (type) {
+            1 -> "洗衣液"
+            2 -> "除菌液"
+            else -> "附加投放"
+        }
+        val title = if (way == 2) "$baseTitle（桶自洁）" else baseTitle
+        return LaundryAddOnGroup(
+            key = "$type:$brand:$way",
+            title = title,
+            type = type,
+            way = way,
+            desc = obj.optText("desc", "description"),
+            items = items,
+        )
+    }
+
+    /**
+     * 解析干衣机 `dryVariableModes`：
+     * - 若该条明确携带 `maximumModeTime > modeTime`（自定义范围模式），按可变时长模式解析；
+     * - 否则按官方推荐固定时长预设解析（如「40分钟标准烘干」）。
+     */
+    private fun parseDryVariableModesArray(array: JSONArray?): List<LaundryMode> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).mapNotNull { idx ->
+            val obj = array.optJSONObject(idx) ?: return@mapNotNull null
+            val duration = obj.optIntFlexible(
+                "modeTime",
+                obj.optIntFlexible("time", obj.optIntFlexible("duration", obj.optIntFlexible("dryTime", 0))),
+            )
+            val rawMax = obj.optIntFlexible(
+                "maximumModeTime",
+                obj.optIntFlexible("maxTime", obj.optIntFlexible("maxDryTime", 0)),
+            )
+            val isVariableRange = rawMax > 0 && rawMax > duration
+            parseSingleMode(
+                obj = obj,
+                isFold = false,
+                isVariableDry = isVariableRange,
+                isCleanSelf = false,
+            )
         }
     }
 
@@ -635,27 +905,99 @@ class XiaolianApi(
         isFold: Boolean,
         isVariableDry: Boolean,
         isCleanSelf: Boolean,
+        groupName: String = "",
+        dispenserDisabled: Boolean = false,
     ): LaundryMode? {
         val id = obj.optText("id", "modeId", "washModeId", "cleanSelfModeId")
-        val name = obj.optText("name", "modeName", "title")
+        val name = obj.optText("modeName", "name", "title")
         if (id.isBlank() && name.isBlank()) return null
 
-        val duration = obj.optInt("time", obj.optInt("duration", obj.optInt("dryTime", obj.optInt("runTime", 30))))
-            .coerceAtLeast(1)
-        val price = obj.optInt("price", obj.optInt("realPrice", obj.optInt("activityPrice", 0)))
-        val orig = obj.optInt("originalPrice", price).coerceAtLeast(price)
-        val minTime = obj.optInt("minTime", obj.optInt("minDryTime", duration)).coerceAtLeast(1)
-        val maxTime = obj.optInt("maxTime", obj.optInt("maxDryTime", duration)).coerceAtLeast(minTime)
-        val step = obj.optInt("stepTime", obj.optInt("timeStep", 10)).coerceAtLeast(1)
-        val unitPrice = obj.optInt("unitPrice", obj.optInt("stepPrice", 0))
+        val duration = obj.optIntFlexible(
+            "modeTime",
+            obj.optIntFlexible(
+                "time",
+                obj.optIntFlexible(
+                    "duration",
+                    obj.optIntFlexible("dryTime", obj.optIntFlexible("runTime", if (isVariableDry) 10 else 30)),
+                ),
+            ),
+        ).coerceAtLeast(1)
+
+        val basePrice = obj.optIntFlexible("price", obj.optIntFlexible("realPrice", 0)).coerceAtLeast(0)
+        val rawActivityId = obj.optText("activityId")
+        val activityIdNum = rawActivityId.toLongOrNull() ?: 0L
+        val activityLimit = obj.optIntFlexible("activityLimitTimes", 0)
+        val activityTimes = obj.optIntFlexible("activityTimes", 0)
+        val activityActive = activityIdNum > 0L && (activityLimit == 0 || activityTimes < activityLimit)
+        val rawActivityPrice = if (obj.has("activityPrice") && !obj.isNull("activityPrice")) {
+            obj.optIntFlexible("activityPrice", -1)
+        } else -1
+        val effectivePrice = if (activityActive && rawActivityPrice >= 0) rawActivityPrice else basePrice
+        val activeActivityId = if (activityActive && rawActivityPrice >= 0) rawActivityId else ""
+        val orig = obj.optIntFlexible("originalPrice", basePrice).coerceAtLeast(effectivePrice)
+
+        // 可变干衣模式（对齐官方小程序 custom-mode 逻辑）：
+        // - intervalModeTime = modeTime（未返回则 10 分钟）；
+        // - minimumModeTime <= 0 时默认等于步长；
+        // - maximumModeTime <= 0 时默认 120 分钟；
+        // - price/activityPrice 为单个 modeTime 计价单位的价格。
+        val step = if (isVariableDry) {
+            val rawStep = obj.optIntFlexible("stepTime", obj.optIntFlexible("timeStep", 0))
+            (if (rawStep > 0) rawStep else duration).coerceAtLeast(1)
+        } else {
+            obj.optIntFlexible("stepTime", obj.optIntFlexible("timeStep", 10)).coerceAtLeast(1)
+        }
+        val rawMin = obj.optIntFlexible(
+            "minimumModeTime",
+            obj.optIntFlexible("minTime", obj.optIntFlexible("minDryTime", 0)),
+        )
+        val rawMax = obj.optIntFlexible(
+            "maximumModeTime",
+            obj.optIntFlexible("maxTime", obj.optIntFlexible("maxDryTime", 0)),
+        )
+        val minTime = if (rawMin > 0) rawMin else if (isVariableDry) step else duration
+        val maxTime = (if (rawMax > 0) rawMax else if (isVariableDry) 120 else duration).coerceAtLeast(minTime)
+        val unitPrice = if (isVariableDry) {
+            val rawUnit = obj.optIntFlexible("unitPrice", obj.optIntFlexible("stepPrice", 0))
+            (if (rawUnit > 0) rawUnit else effectivePrice).coerceAtLeast(0)
+        } else {
+            obj.optIntFlexible("unitPrice", obj.optIntFlexible("stepPrice", 0)).coerceAtLeast(0)
+        }
+        val enabled = if (obj.has("openStatus") && !obj.isNull("openStatus")) {
+            obj.optIntFlexible("openStatus", 1) == 1
+        } else {
+            true
+        }
+
+        val dropperAvailable = if (obj.has("dropperAvailable") && !obj.isNull("dropperAvailable")) {
+            obj.optBoolFlexible("dropperAvailable", true)
+        } else {
+            true
+        }
+        val rawAddOnGroups = if (!dispenserDisabled) {
+            buildList {
+                addAll(parseAddOnGroupsArray(obj.optJSONArray("ddModes")))
+                addAll(parseAddOnGroupsArray(obj.optJSONArray("disinfectModes")))
+                addAll(parseAddOnGroupsArray(obj.optJSONArray("sterilizeModes")))
+                obj.optJSONObject("disinfectMode")?.let(::parseAddOnGroup)?.let(::add)
+            }.distinctBy { it.key }
+        } else {
+            emptyList()
+        }
+        // 当模式标记 dropperAvailable=false（如单脱水）时，屏蔽洗衣液（type=1），仍保留除菌液（type=2）投放
+        val addOnGroups = when {
+            dispenserDisabled -> emptyList()
+            dropperAvailable -> rawAddOnGroups
+            else -> rawAddOnGroups.filter { it.type == 2 }
+        }
 
         return LaundryMode(
             id = id.ifBlank { name },
             name = name.ifBlank { "洗护模式" },
             durationMinutes = duration,
-            priceCents = price,
+            priceCents = effectivePrice,
             originalPriceCents = orig,
-            activityId = obj.optText("activityId"),
+            activityId = activeActivityId,
             isVariableDry = isVariableDry,
             minDryMinutes = minTime,
             maxDryMinutes = maxTime,
@@ -664,6 +1006,9 @@ class XiaolianApi(
             isFold = isFold,
             isCleanSelf = isCleanSelf,
             description = obj.optText("desc", "description", "remark"),
+            enabled = enabled,
+            groupName = groupName,
+            addOnGroups = addOnGroups,
         )
     }
 
@@ -682,7 +1027,14 @@ class XiaolianApi(
         val finishedAt = parseTimestampMillis(obj, "finishTime", "endTime")
 
         val allConsume = obj.optInt("allConsume", obj.optInt("realPay", obj.optInt("actualPay", obj.optInt("price", 0))))
-        val pendingAmount = obj.optInt("pendingAmount", if (status == LaundryOrderStatus.PENDING_PAY) allConsume else 0)
+        val hasExplicitPending = obj.has("pendingAmount") && !obj.isNull("pendingAmount")
+        val pendingAmount = if (hasExplicitPending) {
+            obj.optIntFlexible("pendingAmount", 0)
+        } else if (status == LaundryOrderStatus.PENDING_PAY) {
+            allConsume
+        } else {
+            0
+        }
         val originalPrice = obj.optInt("price", obj.optInt("orderAmount", allConsume)).coerceAtLeast(allConsume)
         val coupon = obj.optInt("bonusAmount", obj.optInt("couponAmount", obj.optInt("discountAmount", 0)))
         val durationMin = obj.optInt("duration", obj.optInt("washTime", obj.optInt("dryTime", 35))).coerceAtLeast(1)
@@ -715,6 +1067,7 @@ class XiaolianApi(
             couponDiscountCents = coupon,
             actualPayCents = allConsume,
             pendingAmountCents = pendingAmount,
+            hasExplicitPendingAmount = hasExplicitPending,
             paymentMethod = obj.optText("payChannelName", "payTypeName"),
         )
     }
@@ -787,6 +1140,16 @@ class XiaolianApi(
         return ""
     }
 
+    private fun JSONObject.optIntFlexible(key: String, default: Int): Int {
+        if (!has(key) || isNull(key)) return default
+        return when (val v = opt(key)) {
+            is Number -> v.toInt()
+            is Boolean -> if (v) 1 else 0
+            is String -> v.trim().toIntOrNull() ?: default
+            else -> default
+        }
+    }
+
     private fun JSONObject.optBoolFlexible(key: String, default: Boolean): Boolean {
         if (!has(key) || isNull(key)) return default
         return when (val v = opt(key)) {
@@ -817,27 +1180,37 @@ class XiaolianApi(
             "yyyy/MM/dd HH:mm:ss",
         )
 
+        private fun isSpinOnlyModeName(name: String): Boolean {
+            val trimmed = name.trim()
+            return trimmed.contains("单脱") || trimmed == "脱水" || trimmed == "仅脱水"
+        }
+
         /**
          * 核对支付宝签名订单字符串 `reqArgs` 中的 `total_amount`（元）是否与预期应付金额（分）严格一致。
          */
         fun verifyAlipayReqArgsAmount(reqArgs: String, expectedAmountFen: Int): Boolean {
             if (reqArgs.isBlank() || expectedAmountFen < 0) return false
-            val pairs = reqArgs.split('&').mapNotNull { part ->
+            val rawPairs = reqArgs.split('&').mapNotNull { part ->
                 val idx = part.indexOf('=')
                 if (idx <= 0) null
-                else part.substring(0, idx) to runCatching {
-                    URLDecoder.decode(part.substring(idx + 1), StandardCharsets.UTF_8.name())
-                }.getOrDefault(part.substring(idx + 1))
+                else part.substring(0, idx).trim() to part.substring(idx + 1).trim()
             }.toMap()
 
-            val totalAmountYuanStr = pairs["biz_content"]?.let { biz ->
-                runCatching { JSONObject(biz).optString("total_amount") }.getOrNull()
-            }?.takeIf { it.isNotBlank() }
-                ?: pairs["total_amount"]?.trim('"')
-                ?: return false
+            val totalAmountYuanStr = rawPairs["biz_content"]?.let { rawBiz ->
+                val decoded = runCatching { URLDecoder.decode(rawBiz, StandardCharsets.UTF_8.name()) }.getOrDefault(rawBiz)
+                runCatching { JSONObject(rawBiz).optString("total_amount") }.getOrNull()?.takeIf { it.isNotBlank() }
+                    ?: runCatching { JSONObject(decoded).optString("total_amount") }.getOrNull()?.takeIf { it.isNotBlank() }
+            } ?: rawPairs["total_amount"]?.let { rawTotal ->
+                runCatching { URLDecoder.decode(rawTotal, StandardCharsets.UTF_8.name()) }
+                    .getOrDefault(rawTotal)
+                    .trim('"')
+            } ?: return false
 
             val actualFen = runCatching {
-                BigDecimal(totalAmountYuanStr.trim()).multiply(BigDecimal(100)).intValueExact()
+                BigDecimal(totalAmountYuanStr.trim())
+                    .multiply(BigDecimal(100))
+                    .stripTrailingZeros()
+                    .intValueExact()
             }.getOrNull() ?: return false
 
             return actualFen == expectedAmountFen

@@ -1,22 +1,29 @@
 package com.fengkao.timetable.widget
 
 import android.content.Context
+import com.fengkao.timetable.R
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * Widget 天气：与课程信息解耦的辅助模块（icon + 23°），15 分钟缓存；
- * 拉取失败静默隐藏，绝不阻塞主渲染。
+ * Widget 天气：与课程信息解耦的辅助模块（新余学院主校区坐标，15 分钟缓存）；
+ * 按 WMO weather_code 映射晴/多云/雨/雪多态图标，拉取失败静默隐藏，绝不阻塞主渲染。
  */
 object WidgetWeather {
 
+    enum class Kind { SUN, CLOUD, RAIN, SNOW }
+
     data class Info(
-        /** Open-Meteo weather_code（渲染器据此选 Material Symbol 图标） */
+        /** Open-Meteo WMO weather_code */
         val code: Int,
         val temp: Int,
     )
+
+    // 新余学院主校区（江西省新余市高新区阳光大道 2666 号，与 xinyu_campus.geojson 对齐）
+    private const val CAMPUS_LAT = 27.863
+    private const val CAMPUS_LNG = 114.991
 
     private const val PREFS = "widget_weather_cache"
     private const val KEY_JSON = "json"
@@ -25,6 +32,21 @@ object WidgetWeather {
 
     private val http: OkHttpClient by lazy {
         OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build()
+    }
+
+    fun kindForCode(code: Int): Kind = when (code) {
+        0, 1 -> Kind.SUN
+        2, 3, 45, 48 -> Kind.CLOUD
+        71, 73, 75, 77, 85, 86 -> Kind.SNOW
+        in 51..67, in 80..82, in 95..99 -> Kind.RAIN
+        else -> Kind.CLOUD
+    }
+
+    fun iconRes(code: Int): Int = when (kindForCode(code)) {
+        Kind.SUN -> R.drawable.i_weather_sun
+        Kind.CLOUD -> R.drawable.i_weather_cloud
+        Kind.RAIN -> R.drawable.i_rain
+        Kind.SNOW -> R.drawable.i_weather_snow
     }
 
     fun cached(context: Context): Info? {
@@ -65,9 +87,8 @@ object WidgetWeather {
 
     private fun fetch(): Info? = runCatching {
         val url = "https://api.open-meteo.com/v1/forecast" +
-            "?latitude=23.873&longitude=111.266" +
+            "?latitude=$CAMPUS_LAT&longitude=$CAMPUS_LNG" +
             "&current=temperature_2m,weather_code" +
-            "&minutely_15=precipitation&forecast_minutely_15=8" +
             "&timezone=Asia%2FShanghai"
         http.newCall(Request.Builder().url(url).build()).execute().use { resp ->
             val body = resp.body?.string() ?: return null

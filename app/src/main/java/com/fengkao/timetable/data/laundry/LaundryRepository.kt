@@ -1,6 +1,8 @@
 package com.fengkao.timetable.data.laundry
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class LaundryCategorySnapshot(
     val type: LaundryDeviceType,
@@ -29,7 +31,9 @@ class LaundryRepository(
     val store: LaundryStore,
     val api: XiaolianApi = XiaolianApi(store),
     private val onRemindersChanged: (() -> Unit)? = null,
+    private val onReminderEvent: ((LaundryOrder, LaundryReminderKind) -> Unit)? = null,
 ) {
+    private val reminderCheckMutex = Mutex()
     val devicesFlow: Flow<List<LaundryDevice>> = store.devicesFlow
     val ordersFlow: Flow<List<LaundryOrder>> = store.ordersFlow
     val reminderPrefsFlow: Flow<LaundryReminderPrefs> = store.reminderPrefsFlow
@@ -55,6 +59,7 @@ class LaundryRepository(
             frozenCents = frozen,
         )
         store.saveAuthState(fullState)
+        onRemindersChanged?.invoke()
         runCatching { refreshOrders(page = 1) }
         return fullState
     }
@@ -68,6 +73,7 @@ class LaundryRepository(
             frozenCents = frozen,
         )
         store.saveAuthState(updated)
+        onRemindersChanged?.invoke()
         return updated
     }
 
@@ -213,7 +219,19 @@ class LaundryRepository(
         return loadCombinedOrderDetail(orderId)
     }
 
-    suspend fun prepareAlipay(orderId: String, amountFen: Int): LaundryAlipayPrepared {
+    suspend fun prepareAlipay(
+        orderId: String,
+        amountFen: Int,
+        knownChannels: List<LaundryPaymentChannel> = emptyList(),
+    ): LaundryAlipayPrepared {
+        require(amountFen > 0) { "应付金额无效，请刷新查单后重试" }
+        val channels = knownChannels.ifEmpty {
+            runCatching { api.fetchPaymentChannels(orderId) }.getOrDefault(emptyList())
+        }
+        val alipayChannel = channels.firstOrNull { it.isAlipay }
+        if (alipayChannel != null && !alipayChannel.isAlipayAppSupported) {
+            throw LaundryApiException("当前订单支付宝渠道暂不可用（状态=${alipayChannel.status}，跳转=${alipayChannel.jumpType}）")
+        }
         val fundsId = api.createAlipayFundsOrder(orderId, amountFen)
         val reqArgs = api.fetchAlipayReqArgs(fundsId)
         if (!XiaolianApi.verifyAlipayReqArgsAmount(reqArgs, amountFen)) {
@@ -274,24 +292,157 @@ class LaundryRepository(
 
     suspend fun loadCombinedOrderDetail(orderId: String): LaundryCombinedOrderDetail {
         val detail = api.fetchCombinedOrderDetail(orderId)
-        val merged = upsertOrderPreservingReminder(store.orders(), detail.order)
-        store.saveOrders(merged)
+        val storedOrder = reminderCheckMutex.withLock {
+            val existing = store.orders()
+            val prefs = store.reminderPrefs()
+            val (merged, events) = upsertOrderAndCollectTransitionEvents(existing, detail.order, prefs)
+            store.saveOrders(merged)
+            events.forEach { (order, kind) -> onReminderEvent?.invoke(order, kind) }
+            merged.firstOrNull { it.orderId == orderId } ?: detail.order
+        }
         onRemindersChanged?.invoke()
-        val storedOrder = merged.firstOrNull { it.orderId == orderId } ?: detail.order
         return detail.copy(order = storedOrder)
     }
 
     suspend fun refreshOrders(page: Int = 1, append: Boolean = false): List<LaundryOrder> {
         val remote = api.fetchOrderList(page = page, size = ORDER_PAGE_SIZE)
-        val existing = store.orders()
-        val merged = if (append) {
-            mergeOrdersPreservingReminders(existing, existing + remote)
-        } else {
-            mergeOrdersPreservingReminders(existing, remote)
+        reminderCheckMutex.withLock {
+            val existing = store.orders()
+            val prefs = store.reminderPrefs()
+            val incoming = if (append) existing + remote else remote
+            val (merged, events) = mergeOrdersAndCollectTransitionEvents(existing, incoming, prefs)
+            store.saveOrders(merged)
+            events.forEach { (order, kind) -> onReminderEvent?.invoke(order, kind) }
         }
-        store.saveOrders(merged)
         onRemindersChanged?.invoke()
         return remote
+    }
+
+    /**
+     * 后台闹钟到期或归零后轮询时调用：向服务端核对真实订单状态并按两段式策略触发提醒。
+     * 1. 若服务端已变为 COMPLETED：立即发最终「已完成」通知；
+     * 2. 若服务端变为异常/退单/取消：发状态变动通知并停止轮询；
+     * 3. 若服务端仍为 RUNNING：倒计时归零后发一次「预计约 3 分钟后洗好」，随后继续 45 秒轮询（最长 20 分钟）。
+     */
+    suspend fun checkDueOrdersForReminders(
+        nowMillis: Long = System.currentTimeMillis(),
+    ): List<Pair<LaundryOrder, LaundryReminderKind>> = reminderCheckMutex.withLock {
+        val prefs = store.reminderPrefs()
+        val existing = store.orders()
+        val dueOrders = LaundryReminderPlanner.collectOrdersNeedingCheck(existing, prefs, nowMillis)
+        if (dueOrders.isEmpty()) return@withLock emptyList()
+
+        val loggedIn = store.authState().loggedIn
+        var currentOrders = existing
+        val emittedEvents = mutableListOf<Pair<LaundryOrder, LaundryReminderKind>>()
+
+        for (order in dueOrders) {
+            if (!loggedIn) {
+                if (prefs.notifyBeforeFinish && !order.preReminderSent) {
+                    val updated = order.copy(
+                        preReminderSent = true,
+                        finishPollStartedAtMillis = order.finishPollStartedAtMillis ?: nowMillis,
+                    )
+                    currentOrders = replaceOrderById(currentOrders, updated)
+                    emittedEvents += updated to LaundryReminderKind.ALMOST_FINISHED
+                }
+                continue
+            }
+
+            try {
+                val detail = api.fetchCombinedOrderDetail(order.orderId)
+                val remote = detail.order
+                when {
+                    remote.status == LaundryOrderStatus.COMPLETED -> {
+                        val shouldNotify = prefs.notifyOnFinish && !order.finishReminderSent
+                        val updated = remote.copy(
+                            reminderEnabled = order.reminderEnabled,
+                            preReminderSent = order.preReminderSent,
+                            finishReminderSent = order.finishReminderSent || shouldNotify,
+                            finishPollStartedAtMillis = null,
+                        )
+                        currentOrders = upsertOrderPreservingReminder(currentOrders, updated)
+                        if (shouldNotify) {
+                            emittedEvents += updated to LaundryReminderKind.FINISHED
+                        }
+                    }
+
+                    LaundryReminderPlanner.isTerminalNotifiableStatus(remote.status) -> {
+                        val shouldNotify = !order.finishReminderSent
+                        val updated = remote.copy(
+                            reminderEnabled = order.reminderEnabled,
+                            preReminderSent = order.preReminderSent,
+                            finishReminderSent = true,
+                            finishPollStartedAtMillis = null,
+                        )
+                        currentOrders = upsertOrderPreservingReminder(currentOrders, updated)
+                        if (shouldNotify) {
+                            emittedEvents += updated to LaundryReminderKind.STATUS_CHANGED
+                        }
+                    }
+
+                    remote.status == LaundryOrderStatus.RUNNING -> {
+                        // 若首次检查时服务端仍明确显示剩余超过 2 分钟（本地缓存偏早），仅校准预计结束时间不提前发预警
+                        if (order.finishPollStartedAtMillis == null && detail.remainingSeconds > 120) {
+                            val calibrated = remote.copy(
+                                reminderEnabled = order.reminderEnabled,
+                                preReminderSent = order.preReminderSent,
+                                finishReminderSent = order.finishReminderSent,
+                                finishPollStartedAtMillis = null,
+                            )
+                            currentOrders = upsertOrderPreservingReminder(currentOrders, calibrated)
+                        } else {
+                            val shouldPreNotify = prefs.notifyBeforeFinish && !order.preReminderSent
+                            val updated = remote.copy(
+                                expectedFinishAtMillis = if (detail.remainingSeconds > 0) {
+                                    remote.expectedFinishAtMillis
+                                } else {
+                                    order.expectedFinishAtMillis ?: remote.expectedFinishAtMillis
+                                },
+                                reminderEnabled = order.reminderEnabled,
+                                preReminderSent = order.preReminderSent || shouldPreNotify,
+                                finishReminderSent = order.finishReminderSent,
+                                finishPollStartedAtMillis = order.finishPollStartedAtMillis ?: nowMillis,
+                            )
+                            currentOrders = upsertOrderPreservingReminder(currentOrders, updated)
+                            if (shouldPreNotify) {
+                                emittedEvents += updated to LaundryReminderKind.ALMOST_FINISHED
+                            }
+                        }
+                    }
+
+                    else -> {
+                        val updated = remote.copy(
+                            reminderEnabled = order.reminderEnabled,
+                            preReminderSent = order.preReminderSent,
+                            finishReminderSent = order.finishReminderSent,
+                            finishPollStartedAtMillis = null,
+                        )
+                        currentOrders = upsertOrderPreservingReminder(currentOrders, updated)
+                    }
+                }
+            } catch (_: LaundrySessionExpiredException) {
+                break
+            } catch (_: Throwable) {
+                // 短暂网络异常时：若尚未发送第一段「预计约 3 分钟后洗好」，仍先发出预警，并保留轮询窗口供下次重试
+                val shouldPreNotify = prefs.notifyBeforeFinish && !order.preReminderSent
+                val updated = order.copy(
+                    preReminderSent = order.preReminderSent || shouldPreNotify,
+                    finishPollStartedAtMillis = order.finishPollStartedAtMillis ?: nowMillis,
+                )
+                currentOrders = replaceOrderById(currentOrders, updated)
+                if (shouldPreNotify) {
+                    emittedEvents += updated to LaundryReminderKind.ALMOST_FINISHED
+                }
+            }
+        }
+
+        if (currentOrders != existing) {
+            store.saveOrders(currentOrders)
+            onRemindersChanged?.invoke()
+        }
+        emittedEvents.forEach { (order, kind) -> onReminderEvent?.invoke(order, kind) }
+        emittedEvents
     }
 
     suspend fun toggleOrderReminder(orderId: String, enabled: Boolean) {
@@ -303,6 +454,9 @@ class LaundryRepository(
     }
 
     suspend fun updateReminderPrefs(prefs: LaundryReminderPrefs) {
+        if (prefs.liveMonitorEnabled) {
+            LaundryMonitorService.clearDismissedOrders()
+        }
         store.saveReminderPrefs(prefs)
         onRemindersChanged?.invoke()
     }
@@ -311,6 +465,9 @@ class LaundryRepository(
         val others = store.devices().filterNot { it.type == type }
         store.saveDevices(fresh + others)
     }
+
+    private fun replaceOrderById(orders: List<LaundryOrder>, updated: LaundryOrder): List<LaundryOrder> =
+        orders.map { if (it.orderId == updated.orderId) updated else it }
 
     companion object {
         const val DEVICE_PAGE_SIZE = 10
@@ -324,8 +481,11 @@ class LaundryRepository(
             val preserved = if (prev != null) {
                 incoming.copy(
                     reminderEnabled = prev.reminderEnabled,
-                    preReminderSent = prev.preReminderSent,
-                    finishReminderSent = prev.finishReminderSent,
+                    preReminderSent = prev.preReminderSent || incoming.preReminderSent,
+                    finishReminderSent = prev.finishReminderSent || incoming.finishReminderSent,
+                    finishPollStartedAtMillis = if (incoming.status == LaundryOrderStatus.RUNNING) {
+                        incoming.finishPollStartedAtMillis ?: prev.finishPollStartedAtMillis
+                    } else null,
                 )
             } else incoming
             val others = existing.filterNot { it.orderId == preserved.orderId || it.orderNo == preserved.orderNo }
@@ -343,12 +503,72 @@ class LaundryRepository(
                 dedup[r.orderId] = if (prev != null) {
                     r.copy(
                         reminderEnabled = prev.reminderEnabled,
-                        preReminderSent = prev.preReminderSent,
-                        finishReminderSent = prev.finishReminderSent,
+                        preReminderSent = prev.preReminderSent || r.preReminderSent,
+                        finishReminderSent = prev.finishReminderSent || r.finishReminderSent,
+                        finishPollStartedAtMillis = if (r.status == LaundryOrderStatus.RUNNING) {
+                            r.finishPollStartedAtMillis ?: prev.finishPollStartedAtMillis
+                        } else null,
                     )
                 } else r
             }
             return dedup.values.sortedByDescending { it.createdAtMillis }
+        }
+
+        private fun detectTerminalTransitionEvent(
+            prev: LaundryOrder?,
+            incoming: LaundryOrder,
+            prefs: LaundryReminderPrefs,
+        ): LaundryReminderKind? {
+            if (prev == null || !prefs.enabled) return null
+            if (prev.status != LaundryOrderStatus.RUNNING || !prev.reminderEnabled || prev.finishReminderSent) {
+                return null
+            }
+            return when {
+                incoming.status == LaundryOrderStatus.COMPLETED && prefs.notifyOnFinish ->
+                    LaundryReminderKind.FINISHED
+                incoming.status != LaundryOrderStatus.COMPLETED &&
+                    LaundryReminderPlanner.isTerminalNotifiableStatus(incoming.status) ->
+                    LaundryReminderKind.STATUS_CHANGED
+                else -> null
+            }
+        }
+
+        private fun upsertOrderAndCollectTransitionEvents(
+            existing: List<LaundryOrder>,
+            incoming: LaundryOrder,
+            prefs: LaundryReminderPrefs,
+        ): Pair<List<LaundryOrder>, List<Pair<LaundryOrder, LaundryReminderKind>>> {
+            val prev = existing.firstOrNull { it.orderId == incoming.orderId || it.orderNo == incoming.orderNo }
+            val eventKind = detectTerminalTransitionEvent(prev, incoming, prefs)
+            val taggedIncoming = if (eventKind != null) incoming.copy(finishReminderSent = true) else incoming
+            val merged = upsertOrderPreservingReminder(existing, taggedIncoming)
+            val stored = merged.firstOrNull { it.orderId == taggedIncoming.orderId || it.orderNo == taggedIncoming.orderNo }
+            val events = if (eventKind != null && stored != null) listOf(stored to eventKind) else emptyList()
+            return merged to events
+        }
+
+        private fun mergeOrdersAndCollectTransitionEvents(
+            local: List<LaundryOrder>,
+            remote: List<LaundryOrder>,
+            prefs: LaundryReminderPrefs,
+        ): Pair<List<LaundryOrder>, List<Pair<LaundryOrder, LaundryReminderKind>>> {
+            val localById = local.associateBy { it.orderId }
+            val events = mutableListOf<Pair<LaundryOrder, LaundryReminderKind>>()
+            val taggedRemote = remote.map { r ->
+                val prev = localById[r.orderId]
+                val eventKind = detectTerminalTransitionEvent(prev, r, prefs)
+                if (eventKind != null) {
+                    val marked = r.copy(finishReminderSent = true)
+                    events += marked to eventKind
+                    marked
+                } else r
+            }
+            val merged = mergeOrdersPreservingReminders(local, taggedRemote)
+            val mergedById = merged.associateBy { it.orderId }
+            val resolvedEvents = events.mapNotNull { (o, kind) ->
+                mergedById[o.orderId]?.let { it to kind }
+            }
+            return merged to resolvedEvents
         }
     }
 }

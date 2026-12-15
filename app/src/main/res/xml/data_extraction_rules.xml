@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <!-- 安装标识必须按设备独立生成，禁止云备份或换机迁移复制 -->
+        <exclude domain="sharedpref" path="yuyu_install_id.xml" />
+        <exclude domain="file" path="apk_updates" />
+        <exclude domain="file" path="feedback_staging" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="yuyu_install_id.xml" />
+        <exclude domain="file" path="apk_updates" />
+        <exclude domain="file" path="feedback_staging" />
+    </device-transfer>
+</data-extraction-rules>

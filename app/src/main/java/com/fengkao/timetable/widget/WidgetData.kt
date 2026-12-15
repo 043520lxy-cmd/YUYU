@@ -191,7 +191,7 @@ object WidgetData {
             title = c.name,
             titleShort = c.nameShort,
             place = c.place.ifBlank { null },
-            cardLabel = "还剩",
+            cardLabel = "本节还剩",
             cardMain = "$mins",
             cardPost = "分钟",
             ringProgress = (elapsed * 100L / total.coerceAtLeast(1L)).toInt().coerceIn(2, 99),
@@ -205,7 +205,7 @@ object WidgetData {
     private fun countdownOrGap(next: WidgetCourse, now: LocalTime, todayCourses: List<WidgetCourse>): WidgetStatus {
         val mins = minutesUntil(now, next.start)
         return when {
-            // 原「即将开始(红)」已删除：≤20min 统一由「即将上课(蓝)」承载
+            // ≤20min 统一由「即将上课(蓝)」承载
             mins <= 20L -> WidgetStatus(
                 kind = WidgetStatus.Kind.COUNTDOWN,
                 tone = WidgetTone.SOON,
@@ -215,14 +215,14 @@ object WidgetData {
                 title = next.name,
                 titleShort = next.nameShort,
                 place = next.place.ifBlank { null },
-                cardLabel = "预计 ${next.start} 上课",
+                cardLabel = "预计上课",
+                cardMain = next.start.toString(),
                 ringProgress = 22,
                 refreshMinutes = 1,
                 courseKey = next.key,
             )
             else -> {
-                // 课间空窗：刚结束一节且下一节还远 → 已下课（紫）
-                // 两行结构：大标题=课程名、小标题=教室；无底部框/进度环
+                // 课间空窗：刚结束一节且下一节还远 → 已下课（紫）+ 底部下一节课预告胶囊
                 val lastPast = todayCourses.lastOrNull { it.state == WidgetCourse.PAST }
                 if (lastPast != null) {
                     WidgetStatus(
@@ -232,6 +232,7 @@ object WidgetData {
                         title = lastPast.name,
                         titleShort = lastPast.nameShort,
                         place = lastPast.place.ifBlank { null },
+                        nextText = "${next.start} · ${next.name}",
                         refreshMinutes = 5,
                         courseKey = lastPast.key,
                     )
@@ -251,7 +252,8 @@ object WidgetData {
         title = next.name,
         titleShort = next.nameShort,
         place = next.place.ifBlank { null },
-        cardLabel = "预计 ${next.start} 上课",
+        cardLabel = "预计上课",
+        cardMain = next.start.toString(),
         ringProgress = 14,
         refreshMinutes = if (mins > 60L) 15 else 5,
         courseKey = next.key,
@@ -319,9 +321,9 @@ object WidgetData {
             "active" -> WidgetSnapshot(
                 WidgetStatus(
                     kind = WidgetStatus.Kind.IN_CLASS, tone = WidgetTone.ACTIVE, label = "正在上课",
-                    title = "高等数学", place = "A栋 203",
-                    cardLabel = "还剩", cardMain = "38", cardPost = "分钟",
-                    ringProgress = 72, refreshMinutes = 1, courseKey = c1.key,
+                    title = "高等数学", place = "明科 A203",
+                    cardLabel = "本节还剩", cardMain = "38", cardPost = "分钟",
+                    ringProgress = 66, refreshMinutes = 1, courseKey = c1.key,
                 ),
                 listOf(
                     c1.copy(state = WidgetCourse.CURRENT),
@@ -334,8 +336,8 @@ object WidgetData {
                 WidgetStatus(
                     kind = WidgetStatus.Kind.COUNTDOWN, tone = WidgetTone.SOON, label = "即将上课",
                     bigNumber = "08", unit = "分钟后",
-                    title = "高等数学", place = "A栋 203",
-                    cardLabel = "预计 10:25 上课", ringProgress = 22,
+                    title = "高等数学", place = "明科 A203",
+                    cardLabel = "预计上课", cardMain = "10:25", ringProgress = 22,
                     refreshMinutes = 1, courseKey = c1.key,
                 ),
                 listOf(
@@ -349,8 +351,8 @@ object WidgetData {
                 WidgetStatus(
                     kind = WidgetStatus.Kind.COUNTDOWN, tone = WidgetTone.NEXT, label = "下一节课",
                     bigNumber = "42", unit = "分钟后",
-                    title = "大学英语", place = "B栋 106",
-                    cardLabel = "预计 10:10 上课", ringProgress = 14,
+                    title = "大学英语", place = "主教 B106",
+                    cardLabel = "预计上课", cardMain = "13:00", ringProgress = 14,
                     refreshMinutes = 5, courseKey = c2.key,
                 ),
                 listOf(
@@ -363,7 +365,8 @@ object WidgetData {
             "gap" -> WidgetSnapshot(
                 WidgetStatus(
                     kind = WidgetStatus.Kind.COURSE_GAP, tone = WidgetTone.DONE, label = "已下课",
-                    title = "高等数学", place = "A栋 203",
+                    title = "高等数学", place = "明科 A203",
+                    nextText = "13:00 · 大学英语",
                     refreshMinutes = 5, courseKey = c1.copy(state = WidgetCourse.PAST).key,
                 ),
                 listOf(

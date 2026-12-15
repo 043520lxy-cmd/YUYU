@@ -51,8 +51,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Security
-import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material.icons.outlined.WbSunny
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -110,6 +108,7 @@ import com.kyant.shapes.Capsule
 import com.kyant.shapes.RoundedCornerStyle
 import com.kyant.shapes.RoundedRectangle
 import kotlinx.coroutines.delay
+import java.net.URLEncoder
 
 // 扫码枪专用辅助色值（主画布纯白/深墨复用于 PureQrCanvasWhite / PureQrCanvasInk）
 private val QrCanvasSubtle = Color(0xFF5F6368)
@@ -118,8 +117,13 @@ private val QrFrameBorder = Color(0xFFEAECEF)
 
 private const val TARGET_SCAN_BRIGHTNESS = 0.92f
 
+/**
+ * 淘宝独立取件身份码（手淘「我的驿站 / 出库码」，与菜鸟身份码 `CS...` 独立，生成 `XN...` 条码，每 3 分钟自动刷新）：
+ * - 携带官方 `source=ST_HOME_ICON` 入口参数，确保冷启动即主动校验 `mtop.com.cainiao.pickup.user.get`
+ *   并在未登录时拉起淘宝 H5 登录，避免缺失 `source` 时仅读空缓存而白屏。
+ */
 internal const val TAOBAO_IDENTITY_URL =
-    "https://market.m.taobao.com/app/cn-yz/multi-activity/authCode.html"
+    "https://pages-fast.m.taobao.com/wow/z/uniapp/1011717/last-mile-fe/end-collect-platform/identity-code?source=ST_HOME_ICON"
 internal const val CAINIAO_WEB_IDENTITY_URL =
     "https://market.m.taobao.com/app/cn-yz/multi-activity/authCode.html?bizEntry=ALIPAY_GUOGUO"
 internal const val PDD_WEB_PICKUP_URL =
@@ -130,6 +134,29 @@ internal const val JD_WEB_IDENTITY_URL =
     "https://convenient-h5.jd.com/identityCode?channel=xueshengjirukou"
 internal const val JD_WEB_ORDER_URL =
     "https://o.m.jd.com/list?orderType=waitReceipt&orderListType=waitReceipt"
+
+/**
+ * 淘宝独立身份码（pages-fast.m.taobao.com/.../identity-code）视图优化脚本：
+ * - 严格限定仅作用于官方淘宝独立身份码页面，绝不干扰登录或授权逻辑；
+ * - 隐藏手淘原生导航栏留白占位（[data-role="quick-menu"]）并锁定纯白底色；
+ * - 修正 lib-login 内嵌登录弹窗在半屏画框与软键盘弹出时的高度自适应与 52px 顶栏遮挡。
+ */
+internal const val TAOBAO_IDENTITY_ENHANCER_JS = """
+(function(){
+  'use strict';
+  if (window.top !== window || location.origin !== 'https://pages-fast.m.taobao.com' || location.pathname.indexOf('/last-mile-fe/end-collect-platform/identity-code') === -1) return;
+  if (document.getElementById('yu-tb-identity-style')) return;
+  var style = document.createElement('style');
+  style.id = 'yu-tb-identity-style';
+  style.textContent = [
+    'html,body{margin:0!important;padding:0!important;background:#fff!important;}',
+    '[data-role="quick-menu"]{display:none!important;}',
+    'body>div:has(>iframe[src*="login"]){position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;transform:none!important;}',
+    'body>div>iframe[src*="login"]{margin-top:52px!important;width:100%!important;height:calc(100vh - 52px)!important;border:0!important;}'
+  ].join('');
+  (document.head || document.documentElement).appendChild(style);
+})();
+"""
 
 /**
  * 京东快递服务站官方身份码（convenient-h5.jd.com/identityCode）视图优化脚本：
@@ -257,7 +284,7 @@ internal const val JD_IDENTITY_ENHANCER_JS = """
  * - 第 2 层（平台切换栏）：四平台等宽胶囊（真实原生 App 图标），切换时固定画框零抖动；
  * - 核心视口：纯白固定高度画框（深色模式下锁定 #FFFFFF 并禁用 WebView 算法反色）；
  * - 第 3 层（统一底部工具栏）：「切换账号 · 亮码偏好」+ 动态「打开 XX App ›」直达入口；
- * - 弹窗内二级面板：「亮码偏好」（点击直跳官方 App、自动提亮开关、拼多多内嵌模式、平台排序与显隐）。
+ * - 弹窗内二级面板：「亮码偏好」（点击直跳官方 App、自动提亮开关、平台排序与显隐）。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -268,8 +295,6 @@ fun IdentityCodeSheet(
     onSelectPlatform: (IdentityPlatform) -> Unit,
     onReorderPlatforms: (List<IdentityPlatform>) -> Unit,
     onToggleVisibility: (IdentityPlatform) -> Unit,
-    onConfirmPddWebRisk: () -> Unit,
-    onSetPddWebMode: (Boolean) -> Unit,
     onSetAutoBrighten: (Boolean) -> Unit = {},
     onSetDirectJumpApp: (Boolean) -> Unit = {},
     onLogoutPlatform: (IdentityPlatform) -> Unit,
@@ -280,7 +305,6 @@ fun IdentityCodeSheet(
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showPrefPanel by rememberSaveable { mutableStateOf(false) }
-    var showPddRiskDialog by rememberSaveable { mutableStateOf(false) }
     var pendingLogoutPlatform by remember { mutableStateOf<IdentityPlatform?>(null) }
     var reloadTrigger by remember { mutableIntStateOf(0) }
 
@@ -488,21 +512,13 @@ fun IdentityCodeSheet(
                                     initialUrl = TAOBAO_IDENTITY_URL,
                                     reloadKey = reloadTrigger * 100 + sessionVer,
                                     clearStorageOnInit = sessionVer > 0,
+                                    pageEnhancerJs = TAOBAO_IDENTITY_ENHANCER_JS,
                                     onSyncLiveSession = onSyncLiveSession,
                                     modifier = Modifier.fillMaxSize(),
                                 )
                                 IdentityPlatform.PDD -> PddIdentityFrameContent(
-                                    useEmbeddedWeb = prefs.pddUseEmbeddedWeb,
-                                    riskAcknowledged = prefs.pddWebRiskAcknowledged,
                                     sessionVersion = sessionVer,
                                     reloadTrigger = reloadTrigger,
-                                    onRequestEmbeddedWebMode = {
-                                        if (prefs.pddWebRiskAcknowledged) {
-                                            onSetPddWebMode(true)
-                                        } else {
-                                            showPddRiskDialog = true
-                                        }
-                                    },
                                     onSyncLiveSession = onSyncLiveSession,
                                 )
                                 IdentityPlatform.JD -> IsolatedIdentityWebView(
@@ -603,74 +619,12 @@ fun IdentityCodeSheet(
                     prefs = prefs,
                     onSetDirectJumpApp = onSetDirectJumpApp,
                     onSetAutoBrighten = onSetAutoBrighten,
-                    onTogglePddWebMode = { enable ->
-                        if (enable && !prefs.pddWebRiskAcknowledged) {
-                            showPddRiskDialog = true
-                        } else {
-                            onSetPddWebMode(enable)
-                        }
-                    },
                     onReorderPlatforms = onReorderPlatforms,
                     onToggleVisibility = onToggleVisibility,
                     onClose = { showPrefPanel = false },
                 )
             }
         }
-    }
-
-    // 拼多多内嵌 WebView 首次开启防互踢警告弹窗
-    if (showPddRiskDialog) {
-        AlertDialog(
-            onDismissRequest = { showPddRiskDialog = false },
-            icon = {
-                Icon(
-                    imageVector = Icons.Outlined.WarningAmber,
-                    contentDescription = null,
-                    tint = IdentityPlatform.PDD.serviceTone.glyph,
-                )
-            },
-            title = {
-                Text("拼多多账号互踢风险提示", fontWeight = FontWeight.Bold, color = InkDark)
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "拼多多网页端与手机客户端存在登录态互斥机制，直接在内嵌网页登录主力账号可能导致拼多多官方 App 被顶下线。",
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                        color = InkDark,
-                    )
-                    Text(
-                        text = "推荐替代方案：\n1. 直接使用「一键跳转官方 App」亮码（零互踢风险）；\n2. 或注册拼多多小号并在官方「号码管理」中关联主力收件手机号后再登录内嵌网页。",
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                        color = InkMid,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showPddRiskDialog = false
-                        onConfirmPddWebRisk()
-                    }
-                ) {
-                    Text("已知晓，开启内嵌网页")
-                }
-            },
-            dismissButton = {
-                Button(
-                    onClick = {
-                        showPddRiskDialog = false
-                        onSetPddWebMode(false)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandGreen, contentColor = Color.White),
-                ) {
-                    Text("保持跳转官方 App")
-                }
-            },
-            containerColor = CardWhite,
-        )
     }
 
     // 单平台切换账号 / 退出登录确认弹窗
@@ -926,127 +880,50 @@ private fun CainiaoIdentityFrameContent(
 
 @Composable
 private fun PddIdentityFrameContent(
-    useEmbeddedWeb: Boolean,
-    riskAcknowledged: Boolean,
     sessionVersion: Int,
     reloadTrigger: Int,
-    onRequestEmbeddedWebMode: () -> Unit,
     onSyncLiveSession: (IdentityPlatform) -> Unit,
 ) {
-    val context = LocalContext.current
     var showPackagesPage by rememberSaveable { mutableStateOf(false) }
 
-    if (!useEmbeddedWeb || !riskAcknowledged) {
-        Column(
+    Column(modifier = Modifier.fillMaxSize()) {
+        // 极简顶部切换条（身份码 / 查包裹）
+        Row(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 18.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+                .fillMaxWidth()
+                .height(36.dp)
+                .background(Color(0xFFF8FAFC))
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            ParcelBrandIcon(
-                brand = IdentityPlatform.PDD.parcelBrand,
-                size = 64.dp,
-                corner = 18.dp,
-                contentDescription = IdentityPlatform.PDD.label,
-            )
-            Spacer(Modifier.height(14.dp))
             Text(
-                text = "拼多多 / 多多买菜取件码",
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold,
-                color = PureQrCanvasInk,
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = "推荐使用「一键跳转官方 App」查看取件身份码，避免网页登录与客户端互踢。",
-                fontSize = 12.5.sp,
-                lineHeight = 18.sp,
+                text = if (showPackagesPage) "多多驿站包裹列表" else "每10分钟自动更新",
+                fontSize = 11.sp,
                 color = QrCanvasSubtle,
-                textAlign = TextAlign.Center,
             )
-            Spacer(Modifier.height(18.dp))
-            Button(
-                onClick = { IdentityDeepLinks.openPinduoduoPickup(context) },
+            Text(
+                text = if (showPackagesPage) "切换身份码" else "查看驿站包裹",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = BrandGreen,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp),
-                shape = RoundedRectangle(14.dp, RoundedCornerStyle.Continuous),
-                colors = ButtonDefaults.buttonColors(containerColor = BrandGreen, contentColor = Color.White),
-            ) {
-                Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("一键跳转拼多多取件页", fontWeight = FontWeight.SemiBold)
-            }
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedRectangle(12.dp, RoundedCornerStyle.Continuous))
-                    .background(QrCanvasSurfaceHint)
-                    .padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Security,
-                    contentDescription = null,
-                    tint = BrandGreen,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = "副号用户可开启内嵌网页码，免切换直接亮码",
-                    fontSize = 11.5.sp,
-                    lineHeight = 16.sp,
-                    color = QrCanvasSubtle,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            Spacer(Modifier.height(4.dp))
-            TextButton(onClick = onRequestEmbeddedWebMode) {
-                Text("开启内嵌网页身份码（建议副号）", fontSize = 12.5.sp, color = BrandGreen)
-            }
-        }
-    } else {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // 极简顶部切换条（身份码 / 查包裹）
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(36.dp)
-                    .background(Color(0xFFF8FAFC))
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = if (showPackagesPage) "多多驿站包裹列表" else "每10分钟自动更新",
-                    fontSize = 11.sp,
-                    color = QrCanvasSubtle,
-                )
-                Text(
-                    text = if (showPackagesPage) "切换身份码" else "查看驿站包裹",
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = BrandGreen,
-                    modifier = Modifier
-                        .clip(RoundedRectangle(6.dp, RoundedCornerStyle.Continuous))
-                        .clickable { showPackagesPage = !showPackagesPage }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                )
-            }
-            HorizontalDivider(thickness = 0.5.dp, color = QrFrameBorder)
-            IsolatedIdentityWebView(
-                platform = IdentityPlatform.PDD,
-                initialUrl = if (showPackagesPage) PDD_WEB_PACKAGES_URL else PDD_WEB_PICKUP_URL,
-                reloadKey = reloadTrigger * 100 + sessionVersion,
-                clearStorageOnInit = sessionVersion > 0,
-                onSyncLiveSession = onSyncLiveSession,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
+                    .clip(RoundedRectangle(6.dp, RoundedCornerStyle.Continuous))
+                    .clickable { showPackagesPage = !showPackagesPage }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
             )
         }
+        HorizontalDivider(thickness = 0.5.dp, color = QrFrameBorder)
+        IsolatedIdentityWebView(
+            platform = IdentityPlatform.PDD,
+            initialUrl = if (showPackagesPage) PDD_WEB_PACKAGES_URL else PDD_WEB_PICKUP_URL,
+            reloadKey = reloadTrigger * 100 + sessionVersion,
+            clearStorageOnInit = sessionVersion > 0,
+            onSyncLiveSession = onSyncLiveSession,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+        )
     }
 }
 
@@ -1055,7 +932,6 @@ private fun IdentityPrefOverlayPanel(
     prefs: IdentityCodePrefs,
     onSetDirectJumpApp: (Boolean) -> Unit,
     onSetAutoBrighten: (Boolean) -> Unit,
-    onTogglePddWebMode: (Boolean) -> Unit,
     onReorderPlatforms: (List<IdentityPlatform>) -> Unit,
     onToggleVisibility: (IdentityPlatform) -> Unit,
     onClose: () -> Unit,
@@ -1107,14 +983,6 @@ private fun IdentityPrefOverlayPanel(
             subtitle = "提高驿站扫码枪识别成功率",
             checked = prefs.autoBrighten,
             onCheckedChange = onSetAutoBrighten,
-        )
-        HorizontalDivider(thickness = 0.5.dp, color = ParcelSubtleBorder)
-
-        PrefToggleRow(
-            title = "拼多多使用内嵌网页码",
-            subtitle = "仅推荐副号开启，避免主力拼多多 App 互踢",
-            checked = prefs.pddUseEmbeddedWeb && prefs.pddWebRiskAcknowledged,
-            onCheckedChange = onTogglePddWebMode,
         )
 
         PlatformOrderEditorCard(
@@ -1297,7 +1165,12 @@ private fun IsolatedIdentityWebView(
                         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                             val rawUrl = request.url?.toString() ?: return true
                             val ecom = platform.toEcommercePlatform()
-                            val onLoginPage = view.url?.lowercase()?.contains("login") == true
+                            val hasLiveAuth = ecom.hasValidAuthCookies(
+                                parseMergedCookiePairs(
+                                    IdentityWebCookieSync.harvestLiveDomainCookies(ecom, syncBridgeFirst = false)
+                                )
+                            )
+                            val onLoginPage = view.url?.lowercase()?.contains("login") == true || !hasLiveAuth
                             val now = System.currentTimeMillis()
                             val userInitiated = request.hasGesture() || (lastTapAtMs > 0L && (now - lastTapAtMs) <= 3_000L)
                             return when (
@@ -1360,6 +1233,12 @@ private fun IsolatedIdentityWebView(
                         override fun onPageCommitVisible(view: WebView?, url: String?) {
                             if (pageEnhancerJs != null && view != null) {
                                 view.evaluateJavascript(pageEnhancerJs, null)
+                            }
+                        }
+
+                        override fun onLoadResource(view: WebView?, url: String?) {
+                            if (url != null && url.contains("loginend.html", ignoreCase = true)) {
+                                view?.post { onSyncLiveSession(platform) }
                             }
                         }
 
@@ -1497,9 +1376,11 @@ object IdentityDeepLinks {
         launchFirstResolvable(context, candidates)
     }
 
+    fun buildTaobaoIdentityDeepLink(targetUrl: String = TAOBAO_IDENTITY_URL): String =
+        "taobao://m.taobao.com/tbopen/index.html?h5Url=${URLEncoder.encode(targetUrl, "UTF-8")}"
+
     fun openTaobaoApp(context: Context) {
-        val taobaoIdentityScheme =
-            "taobao://m.taobao.com/tbopen/index.html?h5Url=https%3A%2F%2Fmarket.m.taobao.com%2Fapp%2Fcn-yz%2Fmulti-activity%2FauthCode.html"
+        val taobaoIdentityScheme = buildTaobaoIdentityDeepLink()
         val candidates = listOf(
             Intent(Intent.ACTION_VIEW, Uri.parse(taobaoIdentityScheme)).apply {
                 setPackage(IdentityPlatform.TAOBAO.appPackageName)

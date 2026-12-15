@@ -38,13 +38,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.automirrored.outlined.Logout
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.outlined.Checkroom
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Today
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.LocationCity
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.MenuBook
@@ -52,6 +54,7 @@ import androidx.compose.material.icons.outlined.Notes
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.School
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.FilterChip
@@ -77,12 +80,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -103,6 +111,7 @@ import com.fengkao.timetable.data.model.CourseNote
 import com.fengkao.timetable.data.model.PeriodTime
 import com.fengkao.timetable.ui.MainViewModel
 import com.fengkao.timetable.ui.LocalArrangeMode
+import com.fengkao.timetable.ui.login.TeachingLoginForm
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import com.fengkao.timetable.ui.glass.GlassElevation
@@ -124,6 +133,7 @@ import com.fengkao.timetable.ui.theme.CoursePalette
 import com.fengkao.timetable.ui.theme.paletteFor
 import com.fengkao.timetable.ui.theme.paletteMapForCourses
 import com.fengkao.timetable.ui.water.ServiceMessage
+import com.fengkao.timetable.ui.water.ServiceTone
 import com.fengkao.timetable.ui.xuexitong.NextClassUi
 import com.fengkao.timetable.ui.xuexitong.NoticeCenterSheet
 import com.fengkao.timetable.ui.xuexitong.SmartNoticeCard
@@ -161,10 +171,19 @@ private val CardTopShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun ScheduleScreen(viewModel: MainViewModel, xuexitongModel: XuexitongViewModel) {
+fun ScheduleScreen(
+    viewModel: MainViewModel,
+    xuexitongModel: XuexitongViewModel,
+    onOpenPlaceOnMap: (String) -> Unit = {},
+    noticePreferredFace: Int? = null,
+    onNoticeCardBoundsChanged: (Rect) -> Unit = {},
+    onCoachBlockingChanged: (Boolean) -> Unit = {},
+) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val xuexitong by xuexitongModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     var showWeekSheet by remember { mutableStateOf(false) }
     var showSearch by remember { mutableStateOf(false) }
@@ -179,6 +198,7 @@ fun ScheduleScreen(viewModel: MainViewModel, xuexitongModel: XuexitongViewModel)
     }
     var showNoticeCenter by remember { mutableStateOf(false) }
     var showXuexitongLogin by remember { mutableStateOf(false) }
+    var showTeachingLogin by remember { mutableStateOf(false) }
     var detailCourse by remember { mutableStateOf<CourseBlock?>(null) }
     // 「改课表」预填：从课表异动卡把新时间/地点带进添加课程表单，用户确认后才落库
     var pendingChange by remember { mutableStateOf<com.fengkao.timetable.data.xuexitong.ScheduleChange?>(null) }
@@ -193,6 +213,48 @@ fun ScheduleScreen(viewModel: MainViewModel, xuexitongModel: XuexitongViewModel)
     LaunchedEffect(xuexitong.loggedIn, xuexitong.sessionExpired) {
         if (xuexitong.loggedIn && !xuexitong.sessionExpired) showXuexitongLogin = false
     }
+    LaunchedEffect(state.loggedIn, state.portalOpen) {
+        if (state.loggedIn || state.portalOpen) showTeachingLogin = false
+    }
+    LaunchedEffect(state.teachingLoginRequested) {
+        if (state.teachingLoginRequested) {
+            showTeachingLogin = true
+            viewModel.consumeTeachingLoginRequest()
+        }
+    }
+    LaunchedEffect(state.xuexitongLoginRequested) {
+        if (state.xuexitongLoginRequested) {
+            showXuexitongLogin = true
+            viewModel.consumeXuexitongLoginRequest()
+        }
+    }
+    var hadTeachingLoginSheet by remember { mutableStateOf(false) }
+    LaunchedEffect(showTeachingLogin, state.portalOpen) {
+        if (showTeachingLogin) {
+            hadTeachingLoginSheet = true
+        } else if (hadTeachingLoginSheet && !state.portalOpen) {
+            hadTeachingLoginSheet = false
+            if (state.settings.homeCoachStage == com.fengkao.timetable.data.local.HomeCoachStage.WAITING_TEACHING_LOGIN) {
+                viewModel.setHomeCoachStage(
+                    com.fengkao.timetable.data.local.HomeCoachStage.nextAfterTeachingDismiss(xuexitong.loggedIn)
+                )
+            }
+        }
+    }
+    var hadXuexitongLoginSheet by remember { mutableStateOf(false) }
+    LaunchedEffect(showXuexitongLogin) {
+        if (showXuexitongLogin) {
+            hadXuexitongLoginSheet = true
+        } else if (hadXuexitongLoginSheet) {
+            hadXuexitongLoginSheet = false
+            if (state.settings.homeCoachStage == com.fengkao.timetable.data.local.HomeCoachStage.WAITING_XUEXITONG_LOGIN) {
+                viewModel.setHomeCoachStage(com.fengkao.timetable.data.local.HomeCoachStage.SERVICE_TAB_PROMPT)
+            }
+        }
+    }
+    val coachBlocked = arrange != null || showTeachingLogin || showXuexitongLogin ||
+        showNoticeCenter || showPlusSheet || showWeekSheet || showSearch || detailCourse != null
+    LaunchedEffect(coachBlocked) { onCoachBlockingChanged(coachBlocked) }
 
     val settings = state.settings
     val term = state.term ?: TermCalculator.autoTerm()
@@ -320,12 +382,20 @@ fun ScheduleScreen(viewModel: MainViewModel, xuexitongModel: XuexitongViewModel)
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            GlassCircleButton(Icons.Filled.Add, "添加", scheduleBackdrop) { showPlusSheet = true }
+            GlassCircleButton(Icons.Rounded.MoreHoriz, "更多", scheduleBackdrop) { showPlusSheet = true }
         }
 
-        // ---- 智能双模卡片：学习通通知 / 临近上课 ----
+        // ---- 智能双模卡片：未登录教务时置顶教务登录引导，已登录后展示学习通通知 / 临近上课 ----
         Spacer(Modifier.height(10.dp))
-        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .onGloballyPositioned { coords ->
+                    val rect = coords.boundsInRoot()
+                    if (rect.width > 0f && rect.height > 0f) onNoticeCardBoundsChanged(rect)
+                }
+        ) {
             SmartNoticeCard(
                 notices = xuexitong.notices,
                 locallyReadIds = xuexitong.locallyReadIds,
@@ -338,10 +408,23 @@ fun ScheduleScreen(viewModel: MainViewModel, xuexitongModel: XuexitongViewModel)
                 tasks = xuexitong.tasks,
                 now = nowMillis,
                 changesCount = xuexitong.changes.size,
+                teachingLoggedIn = state.loggedIn,
+                preferredFace = noticePreferredFace,
                 // 与底栏同一套 backdrop：卡片边缘的折射反射课表内容
                 backdrop = scheduleBackdrop,
                 onOpenCenter = { showNoticeCenter = true },
-                onConnect = { showXuexitongLogin = true },
+                onConnect = {
+                    if (state.settings.homeCoachStage == com.fengkao.timetable.data.local.HomeCoachStage.XUEXITONG_PROMPT) {
+                        viewModel.setHomeCoachStage(com.fengkao.timetable.data.local.HomeCoachStage.WAITING_XUEXITONG_LOGIN)
+                    }
+                    showXuexitongLogin = true
+                },
+                onConnectTeaching = {
+                    if (state.settings.homeCoachStage == com.fengkao.timetable.data.local.HomeCoachStage.TEACHING_PROMPT) {
+                        viewModel.setHomeCoachStage(com.fengkao.timetable.data.local.HomeCoachStage.WAITING_TEACHING_LOGIN)
+                    }
+                    showTeachingLogin = true
+                },
             )
         }
 
@@ -367,7 +450,11 @@ fun ScheduleScreen(viewModel: MainViewModel, xuexitongModel: XuexitongViewModel)
         }
         } else {
             // 排课模式下顶替问候与智能卡的窄条：把可视高度全部让给课表
-            ArrangeTopBar(onExit = { arrange = null })
+            ArrangeTopBar(onExit = {
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+                arrange = null
+            })
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -375,14 +462,18 @@ fun ScheduleScreen(viewModel: MainViewModel, xuexitongModel: XuexitongViewModel)
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "第 ${state.week} 周",
+                    "第 ${state.week} 周 ▾",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = InkDark,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { showWeekSheet = true }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    "点课表空白格开始排课",
+                    "点空白格移位 · 空白处上下滑可看晚课",
                     fontSize = 11.sp,
                     color = InkGray,
                     maxLines = 1,
@@ -419,7 +510,15 @@ fun ScheduleScreen(viewModel: MainViewModel, xuexitongModel: XuexitongViewModel)
                             conflictIndexes = a.conflictIndexes,
                             label = a.name,
                             place = a.place,
-                            onGesture = a::onGesture,
+                            isDragging = a.isDragging,
+                            scrollSignal = a.scrollSignal,
+                            onGesture = { g ->
+                                if (g is GridGesture.TapBlank || g is GridGesture.DragStart) {
+                                    focusManager.clearFocus(force = true)
+                                    keyboardController?.hide()
+                                }
+                                a.onGesture(g)
+                            },
                         )
                     },
                     onCourseClick = { if (arrange == null) detailCourse = it },
@@ -431,13 +530,19 @@ fun ScheduleScreen(viewModel: MainViewModel, xuexitongModel: XuexitongViewModel)
         arrange?.let { a ->
             ArrangePanel(
                 state = a,
+                currentWeek = state.week,
                 periodTimes = settings.periodTimes(),
                 onCancel = { arrange = null },
                 onSave = {
+                    val savedWeeks = a.selectedWeeks.sorted()
                     a.build().forEach { viewModel.addCustomCourse(it) }
                     arrange = null
+                    if (savedWeeks.isNotEmpty() && state.week !in savedWeeks) {
+                        viewModel.selectWeek(savedWeeks.first())
+                    }
                     val label = a.name.trim()
-                    Toast.makeText(context, "已排入课表：$label", Toast.LENGTH_SHORT).show()
+                    val summary = a.weeksSummary()
+                    Toast.makeText(context, "已排入课表（$summary）：$label", Toast.LENGTH_SHORT).show()
                 },
             )
         }
@@ -474,7 +579,19 @@ fun ScheduleScreen(viewModel: MainViewModel, xuexitongModel: XuexitongViewModel)
                 pendingChange = change
                 showNoticeCenter = false
                 // 直接进画布排课：调课通知的新时间会作为幽灵块涂在课表上
-                arrange = buildArrangeState(change, courses, settings.termWeeks, termStart)
+                val built = buildArrangeState(
+                    change = change,
+                    courses = courses,
+                    termWeeks = settings.termWeeks,
+                    termStart = termStart,
+                    currentWeek = state.week,
+                    maxPeriod = maxOf(12, settings.periodTimes().size),
+                    maxDay = if (settings.showWeekend) 7 else 5,
+                )
+                if (built.selectedWeeks.size == 1) {
+                    viewModel.selectWeek(built.selectedWeeks.first())
+                }
+                arrange = built
                 pendingChange = null
             },
         )
@@ -511,17 +628,49 @@ fun ScheduleScreen(viewModel: MainViewModel, xuexitongModel: XuexitongViewModel)
                 Spacer(Modifier.height(8.dp))
                 PlusAction(Icons.Outlined.Checkroom, "添加课程") {
                     showPlusSheet = false
-                    arrange = buildArrangeState(null, courses, settings.termWeeks, termStart)
+                    arrange = buildArrangeState(
+                        change = null,
+                        courses = courses,
+                        termWeeks = settings.termWeeks,
+                        termStart = termStart,
+                        currentWeek = state.week,
+                        maxPeriod = maxOf(12, settings.periodTimes().size),
+                        maxDay = if (settings.showWeekend) 7 else 5,
+                    )
                 }
                 PlusAction(Icons.Filled.Search, "搜索课程") { showPlusSheet = false; showSearch = true }
                 PlusAction(Icons.Outlined.CalendarMonth, "切换学期 / 周次") { showPlusSheet = false; showWeekSheet = true }
                 PlusAction(Icons.Filled.Refresh, "立即刷新") { showPlusSheet = false; viewModel.refresh() }
                 PlusAction(Icons.Filled.Today, "回到本周") { showPlusSheet = false; viewModel.jumpToday() }
                 HorizontalDivider(color = Color(0xFFE0E0E0))
-                PlusAction(Icons.AutoMirrored.Outlined.Logout, "退出登录", tint = Color(0xFFD64541)) {
-                    showPlusSheet = false
-                    viewModel.logout()
+                if (state.loggedIn) {
+                    PlusAction(Icons.AutoMirrored.Outlined.Logout, "退出登录", tint = Color(0xFFD64541)) {
+                        showPlusSheet = false
+                        viewModel.logout()
+                    }
+                } else {
+                    PlusAction(Icons.AutoMirrored.Outlined.Login, "登录教务账户", tint = BrandGreen) {
+                        showPlusSheet = false
+                        showTeachingLogin = true
+                    }
                 }
+            }
+        }
+    }
+
+    // ---- 教务登录弹窗（未登录时从更多操作触发） ----
+    if (showTeachingLogin) {
+        ModalBottomSheet(
+            onDismissRequest = { if (!state.loginBusy) showTeachingLogin = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = SheetColor,
+        ) {
+            Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 28.dp)) {
+                Text("登录教务账户", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = InkDark)
+                Spacer(Modifier.height(4.dp))
+                Text("使用新余学院手机门户账号密码同步课表，或选择网页导入。", fontSize = 12.sp, color = InkMid)
+                Spacer(Modifier.height(14.dp))
+                TeachingLoginForm(viewModel)
             }
         }
     }
@@ -625,7 +774,15 @@ fun ScheduleScreen(viewModel: MainViewModel, xuexitongModel: XuexitongViewModel)
         var noteEditorOpen by remember(course.stableKey) { mutableStateOf(false) }
         // 查看与编辑分两层：点笔记先看（大图/全文），要改再点笔进编辑器
         var noteView by remember(course.stableKey) { mutableStateOf<CourseNote?>(null) }
+        var pendingDeleteCustom by remember(course.stableKey) { mutableStateOf<com.fengkao.timetable.data.model.CustomCourse?>(null) }
         val courseNotes = state.courseNotes.filter { it.course == course.name }
+        val matchedCustom = remember(course, settings.customCourses) {
+            settings.customCourses.firstOrNull { it.matchesBlock(course) }
+        }
+        val sameNameCustoms = remember(matchedCustom, settings.customCourses) {
+            if (matchedCustom == null) emptyList()
+            else settings.customCourses.filter { it.name == matchedCustom.name }
+        }
         // 详情页在「查看/编辑」开着时收起：两层 BottomSheet 叠在一起，下层卡片会透上来，
         // 看起来像渲染错位；关掉上层（保存/返回）详情页会原样回来
         if (!noteEditorOpen && noteView == null) {
@@ -633,13 +790,75 @@ fun ScheduleScreen(viewModel: MainViewModel, xuexitongModel: XuexitongViewModel)
                 course = course,
                 periodTimes = settings.periodTimes(),
                 notes = courseNotes,
+                isCustom = matchedCustom != null,
                 onDismiss = { detailCourse = null },
+                onOpenPlaceOnMap = { place ->
+                    detailCourse = null
+                    onOpenPlaceOnMap(place)
+                },
                 onAddNote = {
                     noteEditor = null
                     noteEditorOpen = true
                 },
                 onOpenNote = { noteView = it },
                 onToggleNoteDone = { viewModel.setCourseNoteDone(it.id, !it.done) },
+                onDeleteCustom = matchedCustom?.let { target -> { pendingDeleteCustom = target } },
+            )
+        }
+        pendingDeleteCustom?.let { target ->
+            val dangerFg = if (IsDark) Color(0xFFFF9B95) else Color(0xFFD64541)
+            val slotSummary = "${DAY_NAMES[(target.dayOfWeek - 1).coerceIn(0, 6)]} ${periodSpanText(target.startPeriod, target.endPeriod)} · ${target.weeksLabel()}"
+            AlertDialog(
+                onDismissRequest = { pendingDeleteCustom = null },
+                containerColor = SheetColor,
+                title = { Text("删除手动课程？", color = InkDark, fontWeight = FontWeight.SemiBold) },
+                text = {
+                    Text(
+                        if (sameNameCustoms.size > 1) {
+                            "《${target.name}》共有 ${sameNameCustoms.size} 个手动排课时段，当前选中：$slotSummary。删除仅影响本地手动课程，不影响教务同步数据。"
+                        } else {
+                            "将删除手动课程《${target.name}》（$slotSummary），不影响教务同步数据。"
+                        },
+                        color = InkMid,
+                        fontSize = 13.5.sp,
+                        lineHeight = 20.sp,
+                    )
+                },
+                confirmButton = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (sameNameCustoms.size > 1) {
+                            TextButton(
+                                onClick = {
+                                    viewModel.removeCustomCourses(sameNameCustoms)
+                                    pendingDeleteCustom = null
+                                    detailCourse = null
+                                    Toast.makeText(context, "已删除《${target.name}》全部 ${sameNameCustoms.size} 个时段", Toast.LENGTH_SHORT).show()
+                                },
+                            ) {
+                                Text("删除全部(${sameNameCustoms.size})", color = dangerFg, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        TextButton(
+                            onClick = {
+                                viewModel.removeCustomCourse(target)
+                                pendingDeleteCustom = null
+                                detailCourse = null
+                                Toast.makeText(context, "已删除手动课程：${target.name}", Toast.LENGTH_SHORT).show()
+                            },
+                        ) {
+                            Text(
+                                if (sameNameCustoms.size > 1) "仅删本时段" else "删除",
+                                color = dangerFg,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingDeleteCustom = null }) {
+                        Text("取消", color = InkMid)
+                    }
+                },
             )
         }
         noteView?.let { viewed ->
@@ -709,12 +928,14 @@ private fun WeekAnimatedGrid(
         val dow = today.takeIf { !it.isBefore(ws) && !it.isAfter(we) }
         val listScroll = rememberScrollState()
         SyncBarScrim(listScroll)
-        // 排课时把草稿时段滚进视野：点「加时段」会挑一段最近的空闲时间（常在 9-11 节），
-        // 它可能落在屏幕外，不滚过去用户会以为按钮点了没反应
+        // 仅在刚进入排课、点「加时段 / 找空位」或切换时段胶囊时自动滚进视野；
+        // 手指拖拽色块期间绝不触发自动滚动，防止网格在手指下方乱跑。
+        val draftOpen = draft != null
+        val draftScrollSignal = draft?.scrollSignal
         val draftTop = draft?.slots?.getOrNull(draft.activeIndex)?.start
         val density = androidx.compose.ui.platform.LocalDensity.current
-        LaunchedEffect(draftTop) {
-            if (draftTop == null) return@LaunchedEffect
+        LaunchedEffect(draftOpen, draftScrollSignal) {
+            if (!draftOpen || draftTop == null) return@LaunchedEffect
             val rowPx = with(density) { ScheduleRowHeight.toPx() }
             // 往上留一行做上下文，别把草稿卡顶到表头下面
             val target = ((draftTop - 2) * rowPx).toInt().coerceAtLeast(0)
@@ -830,10 +1051,13 @@ private fun CourseDetailSheet(
     course: CourseBlock,
     periodTimes: List<PeriodTime>,
     notes: List<CourseNote>,
+    isCustom: Boolean = false,
     onDismiss: () -> Unit,
+    onOpenPlaceOnMap: (String) -> Unit,
     onAddNote: () -> Unit,
     onOpenNote: (CourseNote) -> Unit,
     onToggleNoteDone: (CourseNote) -> Unit,
+    onDeleteCustom: (() -> Unit)? = null,
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -852,15 +1076,34 @@ private fun CourseDetailSheet(
                 CourseMonogram(course.name, size = 58.dp, corner = 17.dp, fontSize = 23.sp)
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(
-                        course.name,
-                        fontSize = 19.sp,
-                        lineHeight = 25.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = InkDark,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            course.name,
+                            fontSize = 19.sp,
+                            lineHeight = 25.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = InkDark,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (isCustom) {
+                            Text(
+                                "手动添加",
+                                fontSize = 10.5.sp,
+                                lineHeight = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = BrandGreen,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(BrandGreen.copy(alpha = 0.12f))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(3.dp))
                     Text(
                         "${course.teacher.ifBlank { "教师待定" }} · ${course.place.ifBlank { "教室待定" }}",
@@ -878,7 +1121,15 @@ private fun CourseDetailSheet(
                 "${DAY_NAMES[course.dayOfWeek - 1]} ${periodRangeText(periodTimes, course.startPeriod, course.endPeriod)}（${periodSpanText(course.startPeriod, course.endPeriod)}）",
             )
             DetailInfoRow(Icons.Outlined.Notes, "周次", course.weeksText.ifBlank { course.weeks.joinToString("、") })
-            DetailInfoRow(Icons.Outlined.LocationOn, "地点", course.place.ifBlank { "—" })
+            val trimmedPlace = course.place.trim()
+            val placeAccentColor = if (IsDark) ServiceTone.Blue.glyph else Color(0xFF1D63D8)
+            DetailInfoRow(
+                icon = Icons.Outlined.LocationOn,
+                label = "地点",
+                value = trimmedPlace.ifEmpty { "—" },
+                valueColor = if (trimmedPlace.isNotEmpty()) placeAccentColor else InkDark,
+                onClick = if (trimmedPlace.isNotEmpty()) { { onOpenPlaceOnMap(trimmedPlace) } } else null,
+            )
             DetailInfoRow(Icons.Outlined.Person, "教师", course.teacher.ifBlank { "—" })
             DetailInfoRow(Icons.Outlined.LocationCity, "校区", course.campus.ifBlank { "—" })
             DetailInfoRow(Icons.Outlined.School, "教学班", course.className.ifBlank { "—" })
@@ -890,15 +1141,60 @@ private fun CourseDetailSheet(
                 onOpen = onOpenNote,
                 onToggleDone = onToggleNoteDone,
             )
+
+            if (onDeleteCustom != null) {
+                val dangerBg = if (IsDark) Color(0x33C0392B) else Color(0xFFFFF1F0)
+                val dangerFg = if (IsDark) Color(0xFFFF9B95) else Color(0xFFD64541)
+                Spacer(Modifier.height(18.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(dangerBg)
+                        .clickable(onClick = onDeleteCustom)
+                        .padding(vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Icon(
+                        Icons.Outlined.DeleteOutline,
+                        contentDescription = null,
+                        tint = dangerFg,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "删除这门手动课程",
+                        color = dangerFg,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun DetailInfoRow(icon: ImageVector, label: String, value: String) {
+private fun DetailInfoRow(
+    icon: ImageVector,
+    label: String,
+    value: String,
+    valueColor: Color = InkDark,
+    onClick: (() -> Unit)? = null,
+) {
     Row(
         Modifier
             .fillMaxWidth()
+            .then(
+                if (onClick != null) {
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onClick)
+                } else {
+                    Modifier
+                }
+            )
             .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -908,7 +1204,7 @@ private fun DetailInfoRow(icon: ImageVector, label: String, value: String) {
         Text(
             value,
             fontSize = 13.sp,
-            color = InkDark,
+            color = valueColor,
             fontWeight = FontWeight.Medium,
             modifier = Modifier.weight(1f),
         )
@@ -1171,22 +1467,33 @@ private fun buildArrangeState(
     courses: List<CourseBlock>,
     termWeeks: Int,
     termStart: LocalDate,
+    currentWeek: Int,
+    maxPeriod: Int = 12,
+    maxDay: Int = 7,
 ): ArrangeState {
+    val safeMaxDay = maxDay.coerceIn(1, 7)
+    val safeMaxPeriod = maxPeriod.coerceAtLeast(8)
     val known = change != null && change.applicable
-    val day = if (known) change?.toDate?.dayOfWeek?.value else null
-    val start = if (known) change?.toStartPeriod else null
-    val end = if (known) change?.toEndPeriod else null
-    val slot = if (day != null && start != null) {
-        ArrangeSlot(day, start, (end ?: start).coerceAtLeast(start))
-    } else {
-        // 没有指定时间：从今天这一列往下找一段两节的空位
-        val todayDay = TermCalculator.today().dayOfWeek.value
-        firstFreeSlot(courses, todayDay)
-    }
     val week = if (known) {
         TermCalculator.weekOf(termStart, change?.toDate ?: TermCalculator.today())
             .coerceIn(1, termWeeks)
     } else null
+    val day = if (known) change?.toDate?.dayOfWeek?.value else null
+    val start = if (known) change?.toStartPeriod else null
+    val end = if (known) change?.toEndPeriod else null
+    val slot = if (day != null && start != null) {
+        val clampedStart = start.coerceIn(1, safeMaxPeriod)
+        ArrangeSlot(
+            day.coerceIn(1, safeMaxDay),
+            clampedStart,
+            (end ?: clampedStart).coerceIn(clampedStart, safeMaxPeriod),
+        )
+    } else {
+        // 没有指定时间：从今天这一列往下找当前周第一段两节的空位
+        val todayDay = TermCalculator.today().dayOfWeek.value.coerceAtMost(safeMaxDay)
+        val scopedCourses = courses.filter { it.weeks.isEmpty() || it.coversWeek(week ?: currentWeek) }
+        firstFreeSlot(scopedCourses, todayDay, safeMaxPeriod, safeMaxDay)
+    }
     return ArrangeState(
         courses = courses,
         termWeeks = termWeeks,
@@ -1194,14 +1501,25 @@ private fun buildArrangeState(
         prefillPlace = if (known) change?.place.orEmpty() else "",
         prefillSlots = listOf(slot),
         prefillWeek = week,
+        maxPeriod = safeMaxPeriod,
+        maxDay = safeMaxDay,
     )
 }
 
 /** 从指定那天开始，找第一段没被占用的两节课 */
-private fun firstFreeSlot(courses: List<CourseBlock>, preferredDay: Int): ArrangeSlot {
-    val days = listOf(preferredDay, 1, 3, 5, 2, 4, 6, 7).map { ((it - 1) % 7) + 1 }.distinct()
+private fun firstFreeSlot(
+    courses: List<CourseBlock>,
+    preferredDay: Int,
+    maxPeriod: Int = 12,
+    maxDay: Int = 7,
+): ArrangeSlot {
+    val safeMaxDay = maxDay.coerceIn(1, 7)
+    val days = listOf(preferredDay, 1, 3, 5, 2, 4, 6, 7)
+        .map { ((it - 1) % 7) + 1 }
+        .filter { it <= safeMaxDay }
+        .distinct()
     for (d in days) {
-        for (s in 1..11 step 2) {
+        for (s in 1..(maxPeriod - 1) step 2) {
             val e = s + 1
             val clash = courses.any { c ->
                 c.dayOfWeek == d && !(e < c.startPeriod || s > c.endPeriod)
@@ -1209,5 +1527,5 @@ private fun firstFreeSlot(courses: List<CourseBlock>, preferredDay: Int): Arrang
             if (!clash) return ArrangeSlot(d, s, e)
         }
     }
-    return ArrangeSlot(preferredDay, 1, 2)
+    return ArrangeSlot(preferredDay.coerceIn(1, safeMaxDay), 1, 2)
 }

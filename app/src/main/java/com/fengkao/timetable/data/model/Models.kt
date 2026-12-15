@@ -18,6 +18,8 @@ data class CourseBlock(
     val weeks: List<Int>,
     val weeksText: String,
     val className: String = "",
+    /** true 表示用户手动添加的本地课程（与教务同步课程区分，便于在课表详情页直接管理/删除）。 */
+    val isCustom: Boolean = false,
 ) {
     fun coversWeek(week: Int): Boolean = week in weeks
 
@@ -87,17 +89,70 @@ data class CustomCourse(
     val endWeek: Int,
     val oddOnly: Boolean = false,
     val evenOnly: Boolean = false,
+    /** 精确自定义周次（如单周补课或离散多周）；为空时按 startWeek..endWeek 与单双周计算 */
+    val customWeeks: List<Int> = emptyList(),
 ) {
-    fun toCourseBlock(): CourseBlock {
-        val weeks = (startWeek..endWeek).filter {
+    fun effectiveWeeks(): List<Int> {
+        if (customWeeks.isNotEmpty()) return customWeeks.filter { it > 0 }.distinct().sorted()
+        if (startWeek > endWeek) return emptyList()
+        return (startWeek..endWeek).filter {
             if (oddOnly) it % 2 == 1 else if (evenOnly) it % 2 == 0 else true
         }
+    }
+
+    fun weeksLabel(): String = formatWeeksLabel(effectiveWeeks())
+
+    fun toCourseBlock(): CourseBlock {
+        val weeks = effectiveWeeks()
         return CourseBlock(
             name = name, place = place, teacher = teacher, campus = "",
             dayOfWeek = dayOfWeek, startPeriod = startPeriod, endPeriod = endPeriod,
-            weeks = weeks, weeksText = "",
+            weeks = weeks, weeksText = formatWeeksLabel(weeks),
+            isCustom = true,
         )
     }
+
+    /** 精确匹配课表中的手动课程格子（仅匹配 isCustom = true，避免误伤同名教务课）。 */
+    fun matchesBlock(block: CourseBlock): Boolean =
+        block.isCustom &&
+            name == block.name &&
+            place == block.place &&
+            teacher == block.teacher &&
+            dayOfWeek == block.dayOfWeek &&
+            startPeriod == block.startPeriod &&
+            endPeriod == block.endPeriod &&
+            effectiveWeeks() == block.weeks
+}
+
+/** 将周次集合格式化为紧凑中文标签（如「第12周」「1-20周」「1-19周(单)」「5、12周」）。 */
+fun formatWeeksLabel(weeks: Iterable<Int>): String {
+    val sorted = weeks.filter { it > 0 }.distinct().sorted()
+    if (sorted.isEmpty()) return ""
+    if (sorted.size == 1) return "第${sorted.first()}周"
+    val first = sorted.first()
+    val last = sorted.last()
+    if (sorted.size == last - first + 1) return "${first}-${last}周"
+    if (sorted.all { it % 2 == 1 } && sorted == (first..last).filter { it % 2 == 1 }) {
+        return "${first}-${last}周(单)"
+    }
+    if (sorted.all { it % 2 == 0 } && sorted == (first..last).filter { it % 2 == 0 }) {
+        return "${first}-${last}周(双)"
+    }
+    val runs = mutableListOf<String>()
+    var runStart = sorted.first()
+    var prev = runStart
+    for (i in 1 until sorted.size) {
+        val cur = sorted[i]
+        if (cur == prev + 1) {
+            prev = cur
+        } else {
+            runs += if (runStart == prev) "$runStart" else "$runStart-$prev"
+            runStart = cur
+            prev = cur
+        }
+    }
+    runs += if (runStart == prev) "$runStart" else "$runStart-$prev"
+    return runs.joinToString("、") + "周"
 }
 
 /**

@@ -6,12 +6,17 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.net.Uri
+import android.os.SystemClock
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.ActivityCompat
 import androidx.compose.material.icons.outlined.Autorenew
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.DirectionsBus
@@ -99,6 +104,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.fengkao.timetable.data.campus.CampusCategory
@@ -111,6 +117,7 @@ import com.fengkao.timetable.ui.LocalArrangeMode
 import com.fengkao.timetable.ui.glass.GlassElevation
 import com.fengkao.timetable.ui.glass.liquidGlassSurface
 import com.fengkao.timetable.ui.theme.BrandGreen
+import com.fengkao.timetable.ui.theme.CardWhite
 import com.fengkao.timetable.ui.theme.GlassEdge
 import com.fengkao.timetable.ui.theme.GlassElevatedColor
 import com.fengkao.timetable.ui.theme.GlassSurfaceColor
@@ -273,25 +280,88 @@ fun CampusMapScreen(
         }
     }
 
+    var permissionReminderOpenSettings by remember { mutableStateOf<Boolean?>(null) }
+    var pendingUserLocateRequest by remember { mutableStateOf(false) }
+    var lastPermissionLaunchAtMs by remember { mutableStateOf(0L) }
+    var pendingFocusAfterSettings by remember { mutableStateOf(false) }
+
+    fun shouldShowLocationRationale(): Boolean {
+        val activity = context.findActivity() ?: return false
+        return ActivityCompat.shouldShowRequestPermissionRationale(
+            activity,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+        ) || ActivityCompat.shouldShowRequestPermissionRationale(
+            activity,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+        )
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { result ->
         val granted = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             result[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        model.onPermissionResult(granted)
+        val fromUserClick = pendingUserLocateRequest
+        pendingUserLocateRequest = false
+        val elapsedMs = SystemClock.elapsedRealtime() - lastPermissionLaunchAtMs
+        val focusOnGrant = fromUserClick || initialFocusPlace.isNullOrBlank()
+        model.onPermissionResult(granted, focusOnGrant = focusOnGrant)
+        if (!granted && fromUserClick && !shouldShowLocationRationale() && elapsedMs < 400L) {
+            // 系统未弹授权框即直接返回拒绝（永久拒绝 / 不再询问），立即弹出引导前往设置的提醒
+            permissionReminderOpenSettings = true
+        }
+    }
+
+    fun launchLocationPermission(fromUserClick: Boolean) {
+        pendingUserLocateRequest = fromUserClick
+        lastPermissionLaunchAtMs = SystemClock.elapsedRealtime()
+        model.markLocationPermissionRequested()
+        permissionLauncher.launch(CAMPUS_LOCATION_PERMISSIONS)
+    }
+
+    // 进入地图时若尚未授予定位权限，主动发起一次位置权限请求
+    LaunchedEffect(Unit) {
+        val hasPerm = model.refreshPermissionState()
+        val action = CampusLocationPermissionPolicy.decideOnMapEntry(
+            hasPermission = hasPerm,
+            alreadyPromptedThisSession = model.hasAutoPromptedLocationOnEntry,
+            hasRequestedBefore = model.hasRequestedLocationPermission(),
+            shouldShowRationale = shouldShowLocationRationale(),
+        )
+        if (action == EntryLocationAction.RequestSystemPermission) {
+            model.markEntryLocationPrompted()
+            launchLocationPermission(fromUserClick = false)
+        }
+    }
+
+    // 从系统应用设置页开启定位权限后返回前台，自动恢复定位并聚焦当前位置
+    LifecycleResumeEffect(Unit) {
+        val nowGranted = model.refreshPermissionState(focusOnGrant = pendingFocusAfterSettings)
+        if (nowGranted && pendingFocusAfterSettings) {
+            pendingFocusAfterSettings = false
+        }
+        onPauseOrDispose {}
     }
 
     fun requestOrFocusLocation() {
-        if (state.hasLocationPermission) {
-            model.startLocationTracking(focusOnFirstFix = true)
-            model.focusMyLocation()
-        } else {
-            permissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION,
-                )
+        val hasPerm = model.refreshPermissionState()
+        when (
+            val action = CampusLocationPermissionPolicy.decideOnLocateClick(
+                hasPermission = hasPerm,
+                hasRequestedBefore = model.hasRequestedLocationPermission(),
+                shouldShowRationale = shouldShowLocationRationale(),
             )
+        ) {
+            LocateClickAction.FocusLocation -> {
+                model.startLocationTracking(focusOnFirstFix = true)
+                model.focusMyLocation()
+            }
+            LocateClickAction.RequestSystemPermission -> {
+                launchLocationPermission(fromUserClick = true)
+            }
+            is LocateClickAction.ShowReminderDialog -> {
+                permissionReminderOpenSettings = action.openSettings
+            }
         }
     }
 
@@ -549,7 +619,7 @@ fun CampusMapScreen(
             }
         }
 
-        // 4. 底部选中建筑/片区详情浮卡
+        // 4. 底部选中建筑/片区详情浮卡（地图页已自动收起底部导航栏，浮卡自然贴近底部）
         AnimatedVisibility(
             visible = !isImmersiveTour && state.selectedFeature != null,
             enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
@@ -716,6 +786,57 @@ fun CampusMapScreen(
         )
     }
 
+    // 未同意位置权限后再次点击「定位到我」时的提醒弹窗（支持重新发起系统授权或跳转应用设置页）
+    permissionReminderOpenSettings?.let { openSettings ->
+        AlertDialog(
+            onDismissRequest = { permissionReminderOpenSettings = null },
+            containerColor = CardWhite,
+            title = {
+                Text(
+                    text = if (openSettings) "请开启位置权限" else "需要位置权限",
+                    fontWeight = FontWeight.SemiBold,
+                    color = InkDark,
+                )
+            },
+            text = {
+                Text(
+                    text = if (openSettings) {
+                        "你尚未开启位置权限，系统已不再自动弹窗。请前往应用设置开启「位置信息」权限，返回地图即可定位你的当前位置。"
+                    } else {
+                        "开启位置权限后，可在校园地图中实时显示你的当前位置、识别所在片区并规划校内步行路线。"
+                    },
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    color = InkMid,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        permissionReminderOpenSettings = null
+                        if (openSettings) {
+                            pendingFocusAfterSettings = true
+                            openAppLocationSettings(context)
+                        } else {
+                            launchLocationPermission(fromUserClick = true)
+                        }
+                    },
+                ) {
+                    Text(
+                        text = if (openSettings) "前往设置" else "去授权",
+                        color = BrandGreen,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { permissionReminderOpenSettings = null }) {
+                    Text("暂不开启", color = InkMid)
+                }
+            },
+        )
+    }
+
     // 多个外部地图 App 已安装时的选择弹窗
     navChooserTarget?.let { target ->
         val installed = remember(target) { CampusExternalNavigator.installedApps(context) }
@@ -761,6 +882,33 @@ fun CampusMapScreen(
                 }
             },
         )
+    }
+}
+
+private val CAMPUS_LOCATION_PERMISSIONS = arrayOf(
+    Manifest.permission.ACCESS_FINE_LOCATION,
+    Manifest.permission.ACCESS_COARSE_LOCATION,
+)
+
+private fun openAppLocationSettings(context: Context) {
+    val appSettings = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.fromParts("package", context.packageName, null),
+    ).apply {
+        if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    val opened = runCatching {
+        context.startActivity(appSettings)
+        true
+    }.getOrDefault(false)
+    if (!opened) {
+        runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_SETTINGS).apply {
+                    if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        }
     }
 }
 

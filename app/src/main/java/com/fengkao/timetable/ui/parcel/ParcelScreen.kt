@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.fengkao.timetable.data.parcel.EcommerceSessionPlatform
+import com.fengkao.timetable.data.parcel.HiddenWebViewWarmup
 import com.fengkao.timetable.data.parcel.IdentityPlatform
 import com.fengkao.timetable.data.parcel.ParcelRecord
 import com.fengkao.timetable.data.parcel.ParcelStatus
@@ -101,6 +102,12 @@ fun ParcelScreen(
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var logisticsDetailRecord by remember { mutableStateOf<ParcelRecord?>(null) }
+
+    // 进场过渡动画播完后在后台预热 WebView Provider，避免首次下拉刷新时主线程同步加载 Chromium 造成卡顿
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(450L)
+        HiddenWebViewWarmup.warmUpIfNeeded(context)
+    }
 
     LaunchedEffect(state.snackbarEvent) {
         val event = state.snackbarEvent ?: return@LaunchedEffect

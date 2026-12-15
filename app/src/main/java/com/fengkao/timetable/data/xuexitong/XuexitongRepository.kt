@@ -57,6 +57,14 @@ class XuexitongRepository(context: Context) {
 
     fun setNotifyEnabled(value: Boolean) = store.setNotifyEnabled(value)
 
+    fun fastPollEnabled(): Boolean = store.fastPollEnabled()
+
+    fun setFastPollEnabled(value: Boolean) = store.setFastPollEnabled(value)
+
+    fun quietHoursEnabled(): Boolean = store.quietHoursEnabled()
+
+    fun setQuietHoursEnabled(value: Boolean) = store.setQuietHoursEnabled(value)
+
     fun markRead(id: String) {
         store.markLocallyRead(listOf(id))
     }

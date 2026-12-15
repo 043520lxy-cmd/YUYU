@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.fengkao.timetable.data.water.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -38,16 +39,27 @@ data class WaterUiState(
 }
 
 class WaterViewModel(application: Application) : AndroidViewModel(application) {
-    private val api = WaterApi()
-    private val store = WaterStore(application)
-    private var token = store.token()
+    private val api by lazy { WaterApi() }
+    private val store by lazy { WaterStore(application) }
+    @Volatile private var token = ""
     private var captchaKey = ""
     private var smsPhone = ""
-    private val _state = MutableStateFlow(WaterUiState(
-        loggedIn = token.isNotBlank(), configured = api.configured, phone = store.phone(),
-        devices = store.devices(), selectedId = store.selectedId(),
-    ))
+    private val initialEmptyState = WaterUiState()
+    private val _state = MutableStateFlow(initialEmptyState)
     val state = _state.asStateFlow()
+
+    private val hydrationJob: Job = viewModelScope.launch(Dispatchers.IO) {
+        val loadedToken = store.token()
+        val loaded = WaterUiState(
+            loggedIn = loadedToken.isNotBlank(),
+            configured = api.configured,
+            phone = store.phone(),
+            devices = store.devices(),
+            selectedId = store.selectedId(),
+        )
+        token = loadedToken
+        _state.compareAndSet(initialEmptyState, loaded)
+    }
 
     private companion object {
         /** 钱包支付失败、可改走支付宝免密的业务码：-82 需要支付、-88 未签约代扣、-20 未绑定一卡通。 */
@@ -64,7 +76,12 @@ class WaterViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun enter() { if (token.isNotBlank()) refresh() }
+    fun enter() {
+        viewModelScope.launch {
+            hydrationJob.join()
+            if (token.isNotBlank()) refresh()
+        }
+    }
     fun phone(value: String) {
         captchaKey = ""
         smsPhone = ""
@@ -91,7 +108,6 @@ class WaterViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 _state.update { it.copy(busy = false) }
                 com.fengkao.timetable.widget.ServiceOperationGate.water.unlock()
-                com.fengkao.timetable.widget.ServiceWidgetUpdater.updateAll(getApplication())
             }
         }
     }

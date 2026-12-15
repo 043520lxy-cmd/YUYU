@@ -13,10 +13,13 @@ import com.fengkao.timetable.data.xuexitong.XuexitongNoticeScheduler
 import com.fengkao.timetable.data.xuexitong.XuexitongNotifier
 import com.fengkao.timetable.data.xuexitong.XuexitongRefresh
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class XuexitongUiState(
     val initialized: Boolean = false,
@@ -39,6 +42,8 @@ data class XuexitongUiState(
     val unreadCount: Int = 0,
     val lastFetchAt: Long = 0L,
     val notifyEnabled: Boolean = true,
+    val fastPollEnabled: Boolean = false,
+    val quietHoursEnabled: Boolean = true,
     val loginAccount: String = "",
     val loginPassword: String = "",
 ) {
@@ -53,14 +58,23 @@ data class XuexitongUiState(
 /** 学习通账户与通知的共享状态（首页卡片、通知抽屉、设置页、初次设置共用）。 */
 class XuexitongViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val repository = (application as TimetableApp).container.xuexitong
-    private val _state = MutableStateFlow(snapshot())
+    private val repository by lazy { (application as TimetableApp).container.xuexitong }
+    private val _state = MutableStateFlow(XuexitongUiState())
     val state = _state.asStateFlow()
 
-    private var lastAutoRefreshAt = 0L
-
-    init {
-        if (repository.hasSession() && repository.notifyEnabled()) {
+    @Volatile private var lastAutoRefreshAt = 0L
+    @Volatile private var lastSnapshotAt = 0L
+    private val initJob: Job = viewModelScope.launch(Dispatchers.IO) {
+        val snap = snapshot()
+        lastSnapshotAt = System.currentTimeMillis()
+        _state.update { old ->
+            snap.copy(
+                busy = old.busy,
+                loginAccount = old.loginAccount.ifBlank { snap.loginAccount },
+                loginPassword = old.loginPassword,
+            )
+        }
+        if (snap.loggedIn && snap.notifyEnabled) {
             XuexitongNoticeScheduler.ensure(application)
         }
     }
@@ -82,6 +96,8 @@ class XuexitongViewModel(application: Application) : AndroidViewModel(applicatio
             unreadCount = repository.unreadCount(),
             lastFetchAt = repository.lastFetchAt(),
             notifyEnabled = repository.notifyEnabled(),
+            fastPollEnabled = repository.fastPollEnabled(),
+            quietHoursEnabled = repository.quietHoursEnabled(),
             loginAccount = repository.phone(),
             message = message,
             error = error,
@@ -110,16 +126,53 @@ class XuexitongViewModel(application: Application) : AndroidViewModel(applicatio
         _state.update { it.copy(message = null, error = false) }
     }
 
-    /** 进入首页时调用：缓存够新就不打网络，避免每次启动都登录/抓取。 */
+    /** 从通知栏点击「停止监听」或切回页面时，回读最新本地开关状态。 */
+    fun reloadLocalPrefs() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val notify = repository.notifyEnabled()
+            val fastPoll = repository.fastPollEnabled()
+            val quietHours = repository.quietHoursEnabled()
+            val lastFetch = repository.lastFetchAt()
+            _state.update {
+                it.copy(
+                    notifyEnabled = notify,
+                    fastPollEnabled = fastPoll,
+                    quietHoursEnabled = quietHours,
+                    lastFetchAt = lastFetch,
+                )
+            }
+        }
+    }
+
+    /** 进入首页时调用：全流程异步在后台线程执行，缓存够新就不打网络，绝不阻塞首页课表首帧。 */
     fun enter() {
-        if (!repository.hasSession() || _state.value.busy) return
-        // 后台 Worker 可能已经抓取过；先回读本地缓存，再决定是否需要联网。
-        syncState()
-        val now = System.currentTimeMillis()
-        val stale = now - repository.lastFetchAt() > 10 * 60_000L
-        if (stale && now - lastAutoRefreshAt > 60_000L) {
-            lastAutoRefreshAt = now
-            refresh(silent = true)
+        viewModelScope.launch {
+            initJob.join()
+            if (_state.value.busy) return@launch
+            val (hasSession, lastFetch) = withContext(Dispatchers.IO) {
+                if (!repository.hasSession()) return@withContext false to 0L
+                val now = System.currentTimeMillis()
+                // 若距离 init 读取超过 2 秒（如从后台切回），再从 IO 回读一次后台 Worker 缓存
+                if (now - lastSnapshotAt > 2_000L) {
+                    val snap = snapshot()
+                    lastSnapshotAt = now
+                    _state.update { old ->
+                        snap.copy(
+                            busy = old.busy,
+                            loginAccount = old.loginAccount.ifBlank { snap.loginAccount },
+                            loginPassword = old.loginPassword,
+                        )
+                    }
+                }
+                true to repository.lastFetchAt()
+            }
+            if (!hasSession || _state.value.busy) return@launch
+            val now = System.currentTimeMillis()
+            val stale = now - lastFetch > 10 * 60_000L
+            if (stale && now - lastAutoRefreshAt > 60_000L) {
+                lastAutoRefreshAt = now
+                refresh(silent = true)
+            }
         }
     }
 
@@ -215,16 +268,38 @@ class XuexitongViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setNotifyEnabled(value: Boolean) {
         repository.setNotifyEnabled(value)
-        if (value && repository.hasSession()) {
-            XuexitongNoticeScheduler.ensure(getApplication())
-        } else {
-            XuexitongNoticeScheduler.cancel(getApplication())
+        if (!value) {
+            repository.setFastPollEnabled(false)
         }
+        XuexitongNoticeScheduler.reconcile(getApplication())
+        syncState()
+    }
+
+    fun setFastPollEnabled(value: Boolean) {
+        if (value && (!repository.hasSession() || repository.sessionExpired())) {
+            syncState("请先登录学习通后再开启极速监听", error = true)
+            return
+        }
+        if (value && !repository.notifyEnabled()) {
+            repository.setNotifyEnabled(true)
+        }
+        repository.setFastPollEnabled(value)
+        XuexitongNoticeScheduler.reconcile(getApplication(), allowStartForeground = true)
+        syncState(
+            if (value) "已开启学习通极速监听（每 ${com.fengkao.timetable.data.xuexitong.XuexitongPollPolicy.FAST_POLL_MINUTES} 分钟检查）"
+            else "已关闭学习通极速监听，恢复为每 ${XuexitongNoticeScheduler.PERIOD_MINUTES} 分钟后台检查",
+        )
+    }
+
+    fun setQuietHoursEnabled(value: Boolean) {
+        repository.setQuietHoursEnabled(value)
+        XuexitongNoticeScheduler.reconcile(getApplication(), allowStartForeground = true)
         syncState()
     }
 
     fun notifyPermissionDenied() {
         repository.setNotifyEnabled(false)
+        repository.setFastPollEnabled(false)
         XuexitongNoticeScheduler.cancel(getApplication())
         syncState("未授予通知权限，已关闭后台提醒；可在系统设置中开启", error = true)
     }
@@ -253,6 +328,8 @@ class XuexitongViewModel(application: Application) : AndroidViewModel(applicatio
                         loginAccount = "",
                         loginPassword = "",
                         notifyEnabled = repository.notifyEnabled(),
+                        fastPollEnabled = repository.fastPollEnabled(),
+                        quietHoursEnabled = repository.quietHoursEnabled(),
                         message = "已退出学习通账户",
                         error = false,
                     )

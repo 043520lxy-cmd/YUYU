@@ -24,15 +24,14 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Build
-import androidx.compose.material.icons.rounded.CreditCard
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.LocalLaundryService
 import androidx.compose.material.icons.rounded.LocalLibrary
 import androidx.compose.material.icons.rounded.Map
+import androidx.compose.material.icons.rounded.Newspaper
 import androidx.compose.material.icons.rounded.Shower
 import androidx.compose.material.icons.rounded.WaterDrop
-import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -131,13 +130,6 @@ data class ServiceEntry(
  */
 val ServiceEntries: List<ServiceEntry> = listOf(
     ServiceEntry(
-        id = "water",
-        label = "喝水",
-        icon = Icons.Rounded.WaterDrop,
-        tone = ServiceTone.Blue,
-        destination = ServiceDestination.Water,
-    ),
-    ServiceEntry(
         id = "shower",
         label = "洗澡",
         icon = Icons.Rounded.Shower,
@@ -148,22 +140,8 @@ val ServiceEntries: List<ServiceEntry> = listOf(
         id = "parcel",
         label = "校园快递",
         icon = Icons.Rounded.Inventory2,
-        tone = ServiceTone.Indigo,
+        tone = ServiceTone.Purple,
         destination = ServiceDestination.Parcel,
-    ),
-    ServiceEntry(
-        id = "campus_map",
-        label = "校园地图",
-        icon = Icons.Rounded.Map,
-        tone = ServiceTone.Green,
-        destination = ServiceDestination.CampusMap,
-    ),
-    ServiceEntry(
-        id = "electricity",
-        label = "充电费",
-        icon = Icons.Rounded.Bolt,
-        tone = ServiceTone.Amber,
-        destination = ServiceDestination.Electricity,
     ),
     ServiceEntry(
         id = "repair",
@@ -173,31 +151,45 @@ val ServiceEntries: List<ServiceEntry> = listOf(
         destination = ServiceDestination.Repair,
     ),
     ServiceEntry(
-        id = "card",
-        label = "校园卡",
-        icon = Icons.Rounded.CreditCard,
-        tone = ServiceTone.Purple,
-        destination = ServiceDestination.ComingSoon,
+        id = "electricity",
+        label = "充电费",
+        icon = Icons.Rounded.Bolt,
+        tone = ServiceTone.Amber,
+        destination = ServiceDestination.Electricity,
     ),
     ServiceEntry(
         id = "laundry",
         label = "洗衣",
         icon = Icons.Rounded.LocalLaundryService,
-        tone = ServiceTone.Green,
+        tone = ServiceTone.Blue,
         destination = ServiceDestination.Laundry,
+    ),
+    ServiceEntry(
+        id = "campus_map",
+        label = "校园地图",
+        icon = Icons.Rounded.Map,
+        tone = ServiceTone.Green,
+        destination = ServiceDestination.CampusMap,
     ),
     ServiceEntry(
         id = "library",
         label = "图书馆",
         icon = Icons.Rounded.LocalLibrary,
-        tone = ServiceTone.Blue,
+        tone = ServiceTone.Purple,
         destination = ServiceDestination.ComingSoon,
     ),
     ServiceEntry(
-        id = "network",
-        label = "校园网",
-        icon = Icons.Rounded.Wifi,
-        tone = ServiceTone.Green,
+        id = "water",
+        label = "喝水",
+        icon = Icons.Rounded.WaterDrop,
+        tone = ServiceTone.Blue,
+        destination = ServiceDestination.Water,
+    ),
+    ServiceEntry(
+        id = "campus_news",
+        label = "校园资讯",
+        icon = Icons.Rounded.Newspaper,
+        tone = ServiceTone.Amber,
         destination = ServiceDestination.ComingSoon,
     ),
 )
@@ -207,6 +199,10 @@ object ServiceSelection {
     var activeId by mutableStateOf<String?>(null)
     var mapFocusPlace by mutableStateOf<String?>(null)
     var mapReturnServiceId by mutableStateOf<String?>(null)
+    var mapReturnTab by mutableStateOf<Int?>(null)
+    var pendingLaundryScan by mutableStateOf(false)
+    var pendingLaundryOrderId by mutableStateOf<String?>(null)
+    var pendingParcelIdentity by mutableStateOf(false)
 }
 
 private const val HubPageKey = "service_hub"
@@ -227,6 +223,9 @@ fun ServiceScreen(
     todayCourses: List<CourseBlock> = emptyList(),
     serviceOrder: List<String> = emptyList(),
     onServiceOrderChange: (List<String>) -> Unit = {},
+    onReturnToTab: (Int) -> Unit = {},
+    onServiceTileBoundsChanged: (String, Rect) -> Unit = { _, _ -> },
+    onServiceCoachBlockingChanged: (Boolean) -> Unit = {},
 ) {
     val holder = rememberSaveableStateHolder()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -242,6 +241,16 @@ fun ServiceScreen(
 
     val activeEntry = orderedEntries.firstOrNull { it.id == ServiceSelection.activeId }
     val stack = if (activeEntry != null) listOf(HubPageKey, activeEntry.id) else listOf(HubPageKey)
+    val serviceCoachBlocked = activeEntry != null || showAllSheet || parcelState.activeIdentityPlatform != null
+    androidx.compose.runtime.LaunchedEffect(serviceCoachBlocked) {
+        onServiceCoachBlockingChanged(serviceCoachBlocked)
+    }
+    androidx.compose.runtime.LaunchedEffect(ServiceSelection.pendingParcelIdentity) {
+        if (ServiceSelection.pendingParcelIdentity) {
+            ServiceSelection.pendingParcelIdentity = false
+            parcelModel.openIdentitySheet()
+        }
+    }
 
     fun openEntry(entry: ServiceEntry) {
         when (entry.destination) {
@@ -255,6 +264,7 @@ fun ServiceScreen(
                 if (entry.destination is ServiceDestination.CampusMap) {
                     ServiceSelection.mapFocusPlace = null
                     ServiceSelection.mapReturnServiceId = null
+                    ServiceSelection.mapReturnTab = null
                 }
                 ServiceSelection.activeId = entry.id
             }
@@ -262,14 +272,23 @@ fun ServiceScreen(
     }
 
     fun closeCurrentService() {
-        if (ServiceSelection.activeId == "campus_map" && ServiceSelection.mapReturnServiceId != null) {
+        val returnTab = ServiceSelection.mapReturnTab
+        if (ServiceSelection.activeId == "campus_map" && returnTab != null) {
+            ServiceSelection.mapFocusPlace = null
+            ServiceSelection.mapReturnServiceId = null
+            ServiceSelection.mapReturnTab = null
+            ServiceSelection.activeId = null
+            onReturnToTab(returnTab)
+        } else if (ServiceSelection.activeId == "campus_map" && ServiceSelection.mapReturnServiceId != null) {
             val returnTo = ServiceSelection.mapReturnServiceId
             ServiceSelection.mapFocusPlace = null
             ServiceSelection.mapReturnServiceId = null
+            ServiceSelection.mapReturnTab = null
             ServiceSelection.activeId = returnTo
         } else {
             ServiceSelection.mapFocusPlace = null
             ServiceSelection.mapReturnServiceId = null
+            ServiceSelection.mapReturnTab = null
             ServiceSelection.activeId = null
         }
     }
@@ -291,6 +310,7 @@ fun ServiceScreen(
                         onOpen = ::openEntry,
                         onOpenAll = { showAllSheet = true },
                         onOpenIdentityCode = { parcelModel.openIdentitySheet() },
+                        onTileBoundsChanged = onServiceTileBoundsChanged,
                     )
                     else -> {
                         val entry = orderedEntries.firstOrNull { it.id == page }
@@ -319,13 +339,16 @@ fun ServiceScreen(
                                 model = laundryModel,
                                 onBack = ::closeCurrentService,
                             )
+                            ServiceDestination.Shower -> ShowerScreen(
+                                model = showerModel,
+                                onBack = ::closeCurrentService,
+                            )
                             else -> ServiceDetailShell(
                                 title = entry?.label.orEmpty(),
                                 onBack = ::closeCurrentService,
                             ) {
                                 when (entry?.destination) {
                                     ServiceDestination.Water -> WaterScreen(waterModel, embedded = true)
-                                    ServiceDestination.Shower -> ShowerScreen(showerModel, embedded = true)
                                     else -> Unit
                                 }
                             }
@@ -367,8 +390,6 @@ fun ServiceScreen(
             onSelectPlatform = parcelModel::selectIdentityPlatformInSheet,
             onReorderPlatforms = parcelModel::reorderIdentityPlatforms,
             onToggleVisibility = parcelModel::toggleIdentityPlatformVisibility,
-            onConfirmPddWebRisk = parcelModel::confirmPddWebModeWithRiskAck,
-            onSetPddWebMode = parcelModel::setPddEmbeddedWebMode,
             onSetAutoBrighten = parcelModel::setAutoBrighten,
             onSetDirectJumpApp = parcelModel::setDirectJumpApp,
             onLogoutPlatform = parcelModel::logoutPlatform,
@@ -390,6 +411,7 @@ private fun ServiceHubGrid(
     onOpen: (ServiceEntry) -> Unit,
     onOpenAll: () -> Unit,
     onOpenIdentityCode: () -> Unit,
+    onTileBoundsChanged: (String, Rect) -> Unit,
 ) {
     val waterState by waterModel.state.collectAsStateWithLifecycle()
     val showerState by showerModel.state.collectAsStateWithLifecycle()
@@ -424,16 +446,19 @@ private fun ServiceHubGrid(
                     entries = entries.take(7),
                     onOpen = onOpen,
                     onOpenAll = onOpenAll,
+                    onTileBoundsChanged = onTileBoundsChanged,
                 )
             }
         }
 
-        // 左列紧凑状态卡：喝水
-        item(key = "widget_water") {
-            WaterWidgetCard(
-                state = waterState,
-                onClick = { onOpen(waterEntry) },
-            )
+        // 实时组件卡：校园洗衣（进行中剩余时间 + 三品类常用设备 + 完工提醒）
+        if (laundryEntry != null) {
+            item(key = "widget_laundry") {
+                LaundryWidgetCard(
+                    state = laundryState,
+                    onClick = { onOpen(laundryEntry) },
+                )
+            }
         }
 
         // 右列丰富状态卡：洗澡（含蓝牙/设备/账户信息，自然形成错版高度差）
@@ -461,14 +486,14 @@ private fun ServiceHubGrid(
             )
         }
 
-        // 实时组件卡：物业报修（4 步漫画指引 + 微信入口）
+        // 实时组件卡：物业报修（报修教程 + 微信入口）
         item(key = "widget_repair") {
             RepairWidgetCard(
                 onClick = { onOpen(repairEntry) },
             )
         }
 
-        // 实时组件卡：充电费（6 步漫画指引 + 校园e码通微信入口）
+        // 实时组件卡：充电费（充电费教程 + 校园e码通微信入口）
         if (electricityEntry != null) {
             item(key = "widget_electricity") {
                 ElectricityWidgetCard(
@@ -477,14 +502,12 @@ private fun ServiceHubGrid(
             }
         }
 
-        // 实时组件卡：校园洗衣（进行中剩余时间 + 三品类常用设备 + 完工提醒）
-        if (laundryEntry != null) {
-            item(key = "widget_laundry") {
-                LaundryWidgetCard(
-                    state = laundryState,
-                    onClick = { onOpen(laundryEntry) },
-                )
-            }
+        // 紧凑状态卡：喝水（置于瀑布流末尾）
+        item(key = "widget_water") {
+            WaterWidgetCard(
+                state = waterState,
+                onClick = { onOpen(waterEntry) },
+            )
         }
     }
 }
@@ -498,6 +521,7 @@ private fun ServiceQuickGrid(
     entries: List<ServiceEntry>,
     onOpen: (ServiceEntry) -> Unit,
     onOpenAll: () -> Unit,
+    onTileBoundsChanged: (String, Rect) -> Unit,
 ) {
     val firstRow = entries.take(4)
     val secondRow = entries.drop(4).take(3)
@@ -520,7 +544,12 @@ private fun ServiceQuickGrid(
                     label = entry.label,
                     muted = entry.destination is ServiceDestination.ComingSoon,
                     onClick = { onOpen(entry) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .onGloballyPositioned { coords ->
+                            val r = coords.boundsInRoot()
+                            if (r.width > 0f && r.height > 0f) onTileBoundsChanged(entry.id, r)
+                        },
                 )
             }
             repeat(4 - firstRow.size) {
@@ -540,7 +569,12 @@ private fun ServiceQuickGrid(
                     label = entry.label,
                     muted = entry.destination is ServiceDestination.ComingSoon,
                     onClick = { onOpen(entry) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .onGloballyPositioned { coords ->
+                            val r = coords.boundsInRoot()
+                            if (r.width > 0f && r.height > 0f) onTileBoundsChanged(entry.id, r)
+                        },
                 )
             }
             repeat(3 - secondRow.size) {
@@ -684,7 +718,7 @@ private fun ParcelWidgetCard(
     }
 
     ServiceWidgetCardFrame(
-        tone = ServiceTone.Indigo,
+        tone = ServiceTone.Purple,
         title = "校园快递",
         footerIcon = Icons.Rounded.Inventory2,
         footerLabel = "取件聚合 · 身份码",
@@ -697,7 +731,7 @@ private fun ParcelWidgetCard(
         ) {
             StatusChip(
                 text = statusBadge,
-                tone = ServiceTone.Indigo,
+                tone = ServiceTone.Purple,
             )
             Row(
                 modifier = Modifier
@@ -711,14 +745,14 @@ private fun ParcelWidgetCard(
                     imageVector = Icons.Outlined.QrCode2,
                     contentDescription = "亮出身份码",
                     modifier = Modifier.size(14.dp),
-                    tint = ServiceTone.Indigo.glyph,
+                    tint = ServiceTone.Purple.glyph,
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
                     text = "亮码",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = ServiceTone.Indigo.glyph,
+                    color = ServiceTone.Purple.glyph,
                 )
             }
         }
@@ -853,7 +887,7 @@ private fun RepairWidgetCard(
         onClick = onClick,
     ) {
         Text(
-            text = "5 步漫画指引快速报修",
+            text = "报修教程",
             fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             color = InkDark,
@@ -879,7 +913,7 @@ private fun ElectricityWidgetCard(
         onClick = onClick,
     ) {
         Text(
-            text = "6 步漫画指引快速充宿舍电费",
+            text = "充电费教程",
             fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             color = InkDark,
@@ -905,6 +939,7 @@ private fun LaundryWidgetCard(
         else -> "洗衣 · 烘干 · 洗鞋"
     }
     val statusBadge = when {
+        running != null && remainingSeconds == 0 -> "即将完成 · 核对状态中"
         running != null && remainingSeconds != null -> "剩余 ${formatRemainingDuration(remainingSeconds)}"
         state.orders.isNotEmpty() -> "最近 ${state.orders.size} 笔洗护订单"
         else -> "扫码使用 · 完工提醒"
@@ -915,7 +950,7 @@ private fun LaundryWidgetCard(
     }
 
     ServiceWidgetCardFrame(
-        tone = ServiceTone.Green,
+        tone = ServiceTone.Blue,
         title = "洗衣",
         footerIcon = Icons.Rounded.LocalLaundryService,
         footerLabel = "校园洗衣",
@@ -931,7 +966,7 @@ private fun LaundryWidgetCard(
         )
         StatusChip(
             text = statusBadge,
-            tone = ServiceTone.Green,
+            tone = ServiceTone.Blue,
         )
         Text(
             text = hint,

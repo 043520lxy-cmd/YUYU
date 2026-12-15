@@ -17,8 +17,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Logout
+import androidx.compose.material.icons.outlined.Bedtime
+import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Button
@@ -29,9 +32,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -45,8 +50,15 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fengkao.timetable.data.xuexitong.NoticeFormat
+import com.fengkao.timetable.data.xuexitong.XuexitongNoticeScheduler
+import com.fengkao.timetable.data.xuexitong.XuexitongPollPolicy
+import com.fengkao.timetable.notify.BackgroundHealth
+import com.fengkao.timetable.ui.profile.DangerFg
 import com.fengkao.timetable.ui.profile.SettingsHint
 import com.fengkao.timetable.ui.profile.SettingsItem
 import com.fengkao.timetable.ui.profile.SettingsSection
@@ -146,7 +158,25 @@ internal fun XuexitongNotificationPermissionEffect(model: XuexitongViewModel) {
 }
 
 @Composable
-internal fun XuexitongAccountPage(state: XuexitongUiState, model: XuexitongViewModel) {
+internal fun XuexitongAccountPage(
+    state: XuexitongUiState,
+    model: XuexitongViewModel,
+    onOpenNotificationHealth: (() -> Unit)? = null,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var health by remember { mutableStateOf(BackgroundHealth.inspect(context)) }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                health = BackgroundHealth.inspect(context)
+                model.reloadLocalPrefs()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     if (state.loggedIn && !state.sessionExpired) {
         SettingsSection {
             SettingsValue("账号", maskAccount(state.phone))
@@ -163,10 +193,43 @@ internal fun XuexitongAccountPage(state: XuexitongUiState, model: XuexitongViewM
             SettingsSwitchItem(
                 title = "后台通知",
                 icon = Icons.Outlined.Notifications,
-                subtitle = "每 ${com.fengkao.timetable.data.xuexitong.XuexitongNoticeScheduler.PERIOD_MINUTES} 分钟检查新通知",
+                subtitle = "每 ${XuexitongNoticeScheduler.PERIOD_MINUTES} 分钟检查新通知（双通道唤醒）",
                 checked = state.notifyEnabled,
                 onChange = model::setNotifyEnabled,
+                divider = true,
             )
+            SettingsSwitchItem(
+                title = "极速监听（每 ${XuexitongPollPolicy.FAST_POLL_MINUTES} 分钟）",
+                icon = Icons.Outlined.Bolt,
+                subtitle = "常驻静音状态提示，在无服务端推送下更快收到作业与签到通知",
+                checked = state.fastPollEnabled,
+                enabled = state.notifyEnabled,
+                onChange = model::setFastPollEnabled,
+                divider = true,
+            )
+            if (state.fastPollEnabled) {
+                SettingsSwitchItem(
+                    title = "夜间静默（23:30–07:00）",
+                    icon = Icons.Outlined.Bedtime,
+                    subtitle = "夜间暂停 3 分钟高频轮询，次日 07:00 自动恢复",
+                    checked = state.quietHoursEnabled,
+                    onChange = model::setQuietHoursEnabled,
+                    divider = true,
+                )
+            }
+            SettingsItem(
+                title = "系统权限与后台保活",
+                icon = Icons.Outlined.Tune,
+                subtitle = if (health.allOptimal) "通知、精确闹钟与电池放行已就绪" else "需放行系统权限，避免锁屏后消息延迟",
+                value = health.summaryLabel(),
+                valueColor = if (health.allOptimal) BrandGreen else DangerFg,
+            ) {
+                if (onOpenNotificationHealth != null) {
+                    onOpenNotificationHealth()
+                } else {
+                    BackgroundHealth.openBatteryOptimizationSettings(context)
+                }
+            }
         }
         SettingsHint("已读状态仅保存在本机；通知内容只来自学习通通知中心，不含私信。")
         SettingsSection(danger = true) {

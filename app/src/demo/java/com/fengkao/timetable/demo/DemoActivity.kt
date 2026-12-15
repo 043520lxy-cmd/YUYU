@@ -126,6 +126,20 @@ class DemoActivity : ComponentActivity() {
                 container.settings.setWelcomeStep(intent.getIntExtra("step", 0))
                 val settings = container.settings.first()
                 setState(main, main.state.value.copy(settings = settings))
+            } else if (screen == "guest") {
+                // 未登录新用户进入首页演示：清空演示课表并打开完整新手指引（教务 → 学习通 → 服务 Tab → 6 项服务）
+                container.settings.setHomeCoachStage(com.fengkao.timetable.data.local.HomeCoachStage.TEACHING_PROMPT)
+                val settings = container.settings.first().copy(
+                    account = "",
+                    passwordEnc = "",
+                    customCourses = emptyList(),
+                    homeCoachStage = com.fengkao.timetable.data.local.HomeCoachStage.TEACHING_PROMPT,
+                )
+                setState(main, main.state.value.copy(loggedIn = false, schedule = null, settings = settings))
+                val xxt = provider[com.fengkao.timetable.ui.xuexitong.XuexitongViewModel::class.java]
+                setState(xxt, xxt.state.value.copy(loggedIn = false, notices = emptyList(), tasks = emptyList(), unreadCount = 0))
+            } else {
+                container.settings.setHomeCoachStage(com.fengkao.timetable.data.local.HomeCoachStage.DONE)
             }
             setContent {
                 TimetableTheme {

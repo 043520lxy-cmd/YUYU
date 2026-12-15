@@ -108,6 +108,20 @@ class XuexitongStore(context: Context) {
         prefs.edit().putBoolean(KEY_NOTIFY_ENABLED, value).apply()
     }
 
+    /** 极速监听模式（静音前台每 3 分钟检查新通知，默认关闭，由用户按需开启）。 */
+    fun fastPollEnabled(): Boolean = prefs.getBoolean(KEY_FAST_POLL_ENABLED, false)
+
+    fun setFastPollEnabled(value: Boolean) {
+        prefs.edit().putBoolean(KEY_FAST_POLL_ENABLED, value).apply()
+    }
+
+    /** 极速监听的夜间静默时段（23:30–07:00 暂停高频轮询，默认开启）。 */
+    fun quietHoursEnabled(): Boolean = prefs.getBoolean(KEY_QUIET_HOURS_ENABLED, true)
+
+    fun setQuietHoursEnabled(value: Boolean) {
+        prefs.edit().putBoolean(KEY_QUIET_HOURS_ENABLED, value).apply()
+    }
+
     fun sessionExpired(): Boolean = prefs.getBoolean(KEY_SESSION_EXPIRED, false)
 
     fun setSessionExpired(value: Boolean) {
@@ -129,6 +143,8 @@ class XuexitongStore(context: Context) {
         const val KEY_BASELINE_DONE = "baseline_done"
         const val KEY_LAST_FETCH = "last_fetch_at"
         const val KEY_NOTIFY_ENABLED = "notify_enabled"
+        const val KEY_FAST_POLL_ENABLED = "fast_poll_enabled"
+        const val KEY_QUIET_HOURS_ENABLED = "quiet_hours_enabled"
         const val KEY_SESSION_EXPIRED = "session_expired"
     }
 }

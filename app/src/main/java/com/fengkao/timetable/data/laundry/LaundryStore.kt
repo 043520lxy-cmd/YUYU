@@ -114,8 +114,7 @@ class LaundryStore(
     suspend fun reminderPrefs(): LaundryReminderPrefs = reminderPrefsFlow.first()
 
     suspend fun saveReminderPrefs(prefs: LaundryReminderPrefs) {
-        val normalized = prefs.copy(preNotifyMinutes = prefs.preNotifyMinutes.coerceIn(0, 15))
-        val raw = json.encodeToString(LaundryReminderPrefs.serializer(), normalized)
+        val raw = json.encodeToString(LaundryReminderPrefs.serializer(), prefs)
         dataStore.edit { it[Keys.reminderPrefsJson] = raw }
     }
 

@@ -39,8 +39,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
@@ -57,6 +60,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -93,7 +98,9 @@ import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
 import com.kyant.shapes.Capsule
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.sign
 
@@ -124,16 +131,17 @@ val LocalArrangeMode = staticCompositionLocalOf<(Boolean) -> Unit> { {} }
 @Composable
 fun MainScaffold(viewModel: MainViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val waterModel: WaterViewModel = viewModel()
-    val showerModel: ShowerViewModel = viewModel()
-    val parcelModel: com.fengkao.timetable.ui.parcel.ParcelViewModel = viewModel()
-    val laundryModel: com.fengkao.timetable.ui.laundry.LaundryViewModel = viewModel()
     val xuexitongModel: com.fengkao.timetable.ui.xuexitong.XuexitongViewModel = viewModel()
     com.fengkao.timetable.ui.xuexitong.XuexitongNotificationPermissionEffect(xuexitongModel)
     val tabStateHolder = rememberSaveableStateHolder()
     val backdrop = rememberLayerBackdrop()
-    // 画布排课模式：底栏让位，否则会压住底部的排课表单（demo 也是这么处理的）
+    // 画布排课模式与校园地图全屏页收起底栏，让底部卡片和表单自然贴底不被遮挡
     var arrangeActive by remember { mutableStateOf(false) }
+    // 引导目标坐标与遮挡态独立托管在稳定容器中：仅 MainCoachmarkHost 读取，避免触发 MainScaffold/底栏/页面重组
+    val coachBounds = remember { CoachmarkBoundsRegistry() }
+    var noticePreferredFace by remember { mutableStateOf<Int?>(null) }
+    val hideBottomBar = arrangeActive ||
+        (state.selectedTab == 1 && com.fengkao.timetable.ui.service.ServiceSelection.activeId == "campus_map")
 
     Box(
         Modifier
@@ -155,6 +163,10 @@ fun MainScaffold(viewModel: MainViewModel) {
                     CompositionLocalProvider(LocalPredictiveBack provides state.settings.predictiveBack, LocalPageActive provides (tab == state.selectedTab), LocalArrangeMode provides { on: Boolean -> arrangeActive = on }) {
                     when (tab) {
                         1 -> {
+                            val waterModel: WaterViewModel = viewModel()
+                            val showerModel: ShowerViewModel = viewModel()
+                            val parcelModel: com.fengkao.timetable.ui.parcel.ParcelViewModel = viewModel()
+                            val laundryModel: com.fengkao.timetable.ui.laundry.LaundryViewModel = viewModel()
                             val todayCourses = remember(state.schedule, state.settings.customCourses, state.settings.hiddenCourses, state.week) {
                                 val todayDow = java.time.LocalDate.now().dayOfWeek.value
                                 val synced = state.schedule?.courses.orEmpty()
@@ -172,19 +184,41 @@ fun MainScaffold(viewModel: MainViewModel) {
                                 todayCourses = todayCourses,
                                 serviceOrder = state.settings.serviceOrder,
                                 onServiceOrderChange = viewModel::setServiceOrder,
+                                onReturnToTab = viewModel::setTab,
+                                onServiceTileBoundsChanged = coachBounds::updateServiceTile,
+                                onServiceCoachBlockingChanged = coachBounds::updateServiceBlocked,
                             )
                         }
-                        2 -> ProfileScreen(viewModel, waterModel, showerModel, xuexitongModel)
-                        else -> ScheduleScreen(viewModel, xuexitongModel)
+                        2 -> {
+                            val waterModel: WaterViewModel = viewModel()
+                            val showerModel: ShowerViewModel = viewModel()
+                            val parcelModel: com.fengkao.timetable.ui.parcel.ParcelViewModel = viewModel()
+                            val laundryModel: com.fengkao.timetable.ui.laundry.LaundryViewModel = viewModel()
+                            ProfileScreen(viewModel, waterModel, showerModel, laundryModel, parcelModel, xuexitongModel)
+                        }
+                        else -> ScheduleScreen(
+                            viewModel = viewModel,
+                            xuexitongModel = xuexitongModel,
+                            onOpenPlaceOnMap = { place ->
+                                com.fengkao.timetable.ui.service.ServiceSelection.mapFocusPlace = place
+                                com.fengkao.timetable.ui.service.ServiceSelection.mapReturnServiceId = null
+                                com.fengkao.timetable.ui.service.ServiceSelection.mapReturnTab = 0
+                                com.fengkao.timetable.ui.service.ServiceSelection.activeId = "campus_map"
+                                viewModel.setTab(1)
+                            },
+                            noticePreferredFace = noticePreferredFace,
+                            onNoticeCardBoundsChanged = coachBounds::updateNoticeCard,
+                            onCoachBlockingChanged = coachBounds::updateScheduleBlocked,
+                        )
                     }
                     }
                 }
             }
         }
 
-        // 排课模式收起底栏：底部整块让给排课表单，避免两张卡叠在一起
+        // 排课模式与校园地图收起底栏：底部整块让给排课表单与地图详情浮卡
         androidx.compose.animation.AnimatedVisibility(
-            visible = !arrangeActive,
+            visible = !hideBottomBar,
             enter = fadeIn(tween(120)),
             exit = fadeOut(tween(120)),
             modifier = Modifier.align(Alignment.BottomCenter),
@@ -193,28 +227,258 @@ fun MainScaffold(viewModel: MainViewModel) {
                 selected = state.selectedTab,
                 onTabSelected = viewModel::setTab,
                 backdrop = backdrop,
+                onServiceTabBoundsChanged = coachBounds::updateServiceTab,
                 modifier = Modifier
                     .padding(horizontal = 20.dp)
                     .navigationBarsPadding()
                     .padding(bottom = 10.dp),
             )
         }
-    }
 
-    // 检查更新：冷启动在后台静默查一次（12 小时内不重复），命中就弹窗
-    val context = androidx.compose.ui.platform.LocalContext.current
-    LaunchedEffect(Unit) { viewModel.autoCheckUpdate() }
-    state.updateAvailable?.let { info ->
-        com.fengkao.timetable.ui.update.UpdateDialog(
-            info = info,
-            onDownload = {
-                com.fengkao.timetable.ui.update.openUpdatePage(context, info)
-                viewModel.dismissUpdatePrompt()
+        // 新用户全应用聚光灯巡礼独立宿主：内部读取坐标状态，彻底隔离主框架重组
+        MainCoachmarkHost(
+            viewModel = viewModel,
+            state = state,
+            xuexitongModel = xuexitongModel,
+            hideBottomBar = hideBottomBar,
+            bounds = coachBounds,
+            onNoticePreferredFaceChanged = { face ->
+                if (noticePreferredFace != face) noticePreferredFace = face
             },
-            onLater = { viewModel.dismissUpdatePrompt() },
-            onSkipVersion = { viewModel.skipUpdateVersion(info.version) },
         )
     }
+
+    // 检查更新：首屏课表渲染完成后异步检查一次（不抢冷启动首帧）
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val downloadState by viewModel.apkDownloadState.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(1_200L)
+        viewModel.launchCheckUpdate()
+    }
+    if (state.updateDialogVisible) {
+        val backend = state.backendUpdate
+        val fallback = state.fallbackUpdate
+        if (backend != null) {
+            com.fengkao.timetable.ui.update.AppUpdateDialog(
+                update = backend,
+                downloadState = downloadState,
+                onStartOrResume = viewModel::startUpdateDownload,
+                onPause = viewModel::pauseUpdateDownload,
+                onMoveToBackground = viewModel::moveUpdateDownloadToBackground,
+                onInstall = { viewModel.installDownloadedApk(context) },
+                onOpenInstallPermission = { viewModel.openInstallPermissionSettings(context) },
+                onRecheck = { viewModel.checkUpdate(manual = true, forceShowDialog = true) },
+                onLater = viewModel::dismissUpdatePrompt,
+                onExitApp = { com.fengkao.timetable.ui.update.exitAppGracefully(context) },
+            )
+        } else if (fallback != null) {
+            com.fengkao.timetable.ui.update.UpdateDialog(
+                info = fallback,
+                onDownload = {
+                    com.fengkao.timetable.ui.update.openUpdatePage(context, fallback)
+                    viewModel.dismissUpdatePrompt()
+                },
+                onLater = viewModel::dismissUpdatePrompt,
+                onSkipVersion = { viewModel.skipUpdateVersion(fallback.version) },
+            )
+        }
+    }
+}
+
+@Stable
+private class CoachmarkBoundsRegistry {
+    var noticeCardBounds by mutableStateOf<Rect?>(null)
+        private set
+    var serviceTabBounds by mutableStateOf<Rect?>(null)
+        private set
+    val serviceTileBounds = mutableStateMapOf<String, Rect>()
+    var scheduleCoachBlocked by mutableStateOf(false)
+        private set
+    var serviceCoachBlocked by mutableStateOf(false)
+        private set
+
+    fun updateNoticeCard(rect: Rect) {
+        if (!rect.roughlyEquals(noticeCardBounds)) noticeCardBounds = rect
+    }
+
+    fun updateServiceTab(rect: Rect) {
+        if (!rect.roughlyEquals(serviceTabBounds)) serviceTabBounds = rect
+    }
+
+    fun updateServiceTile(id: String, rect: Rect) {
+        if (!rect.roughlyEquals(serviceTileBounds[id])) serviceTileBounds[id] = rect
+    }
+
+    fun updateScheduleBlocked(blocked: Boolean) {
+        if (scheduleCoachBlocked != blocked) scheduleCoachBlocked = blocked
+    }
+
+    fun updateServiceBlocked(blocked: Boolean) {
+        if (serviceCoachBlocked != blocked) serviceCoachBlocked = blocked
+    }
+}
+
+private fun Rect.roughlyEquals(other: Rect?): Boolean {
+    if (other == null) return false
+    return abs(left - other.left) < 0.75f &&
+        abs(top - other.top) < 0.75f &&
+        abs(right - other.right) < 0.75f &&
+        abs(bottom - other.bottom) < 0.75f
+}
+
+@Composable
+private fun MainCoachmarkHost(
+    viewModel: MainViewModel,
+    state: MainUiState,
+    xuexitongModel: com.fengkao.timetable.ui.xuexitong.XuexitongViewModel,
+    hideBottomBar: Boolean,
+    bounds: CoachmarkBoundsRegistry,
+    onNoticePreferredFaceChanged: (Int?) -> Unit,
+) {
+    val xuexitong by xuexitongModel.state.collectAsStateWithLifecycle()
+    val app = androidx.compose.ui.platform.LocalContext.current.applicationContext as? com.fengkao.timetable.TimetableApp
+    val hasAnyCourses = state.schedule?.courses.orEmpty().isNotEmpty() || state.settings.customCourses.isNotEmpty()
+    val coachStage = state.settings.homeCoachStage
+    val homeCoachEnvReady = state.selectedTab == 0 &&
+        !state.portalOpen &&
+        !bounds.scheduleCoachBlocked &&
+        !hideBottomBar &&
+        !state.updateDialogVisible
+    val serviceCoachEnvReady = state.selectedTab == 1 &&
+        !state.portalOpen &&
+        !bounds.serviceCoachBlocked &&
+        !hideBottomBar &&
+        !state.updateDialogVisible
+
+    // 在用户准备前往服务页前，于 IO 线程静默预热快递与洗衣 DataStore 缓存，消除首次切入服务页卡顿
+    LaunchedEffect(coachStage) {
+        if (coachStage == com.fengkao.timetable.data.local.HomeCoachStage.SERVICE_TAB_PROMPT ||
+            coachStage == com.fengkao.timetable.data.local.HomeCoachStage.WAITING_SERVICE_VISIT
+        ) {
+            withContext(Dispatchers.IO) {
+                runCatching { app?.container?.parcel?.store?.accounts() }
+                runCatching { app?.container?.laundry?.store?.authState() }
+            }
+        }
+    }
+
+    // 网页教务门户关闭时若仍停留在等待教务登录态，自动推进至下一步
+    var hadPortalOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(state.portalOpen) {
+        if (state.portalOpen) {
+            hadPortalOpen = true
+        } else if (hadPortalOpen) {
+            hadPortalOpen = false
+            if (coachStage == com.fengkao.timetable.data.local.HomeCoachStage.WAITING_TEACHING_LOGIN) {
+                viewModel.setHomeCoachStage(
+                    com.fengkao.timetable.data.local.HomeCoachStage.nextAfterTeachingDismiss(xuexitong.loggedIn)
+                )
+            }
+        }
+    }
+
+    // 自动状态流转：教务/学习通登录完成，或用户首次进入「服务」总览页时自动启动 6 项服务引导
+    LaunchedEffect(coachStage, state.loggedIn, hasAnyCourses, xuexitong.loggedIn, serviceCoachEnvReady) {
+        val stage = com.fengkao.timetable.data.local.HomeCoachStage
+        if (serviceCoachEnvReady) {
+            val nextForService = stage.stageOnEnterServiceHub(coachStage)
+            if (nextForService != coachStage) {
+                viewModel.setHomeCoachStage(nextForService)
+                return@LaunchedEffect
+            }
+        }
+        when (coachStage) {
+            stage.TEACHING_PROMPT -> {
+                if (state.loggedIn || hasAnyCourses) {
+                    viewModel.setHomeCoachStage(stage.nextAfterTeachingDismiss(xuexitong.loggedIn))
+                }
+            }
+            stage.WAITING_TEACHING_LOGIN -> {
+                if (state.loggedIn) {
+                    viewModel.setHomeCoachStage(stage.nextAfterTeachingDismiss(xuexitong.loggedIn))
+                }
+            }
+            stage.XUEXITONG_PROMPT -> {
+                if (xuexitong.loggedIn) {
+                    viewModel.setHomeCoachStage(stage.SERVICE_TAB_PROMPT)
+                }
+            }
+        }
+    }
+
+    // 兜底：若某项服务被自定义移出顶部 2×4 网格导致无坐标，等待网格布局完成后自动跳到下一项
+    LaunchedEffect(coachStage, serviceCoachEnvReady, bounds.serviceTileBounds.size) {
+        if (!serviceCoachEnvReady || bounds.serviceTileBounds.isEmpty()) return@LaunchedEffect
+        val expectedId = serviceCoachTileIdOf(coachStage) ?: return@LaunchedEffect
+        if (expectedId !in bounds.serviceTileBounds) {
+            kotlinx.coroutines.delay(250L)
+            if (expectedId !in bounds.serviceTileBounds) {
+                viewModel.setHomeCoachStage(com.fengkao.timetable.data.local.HomeCoachStage.nextServiceStage(coachStage))
+            }
+        }
+    }
+
+    val activeCoachStep = buildActiveCoachStep(
+        stage = coachStage,
+        homeEnvReady = homeCoachEnvReady,
+        serviceEnvReady = serviceCoachEnvReady,
+        teachingLoggedIn = state.loggedIn,
+        hasAnyCourses = hasAnyCourses,
+        xuexitongLoggedIn = xuexitong.loggedIn,
+        noticeCardBounds = bounds.noticeCardBounds,
+        serviceTabBounds = bounds.serviceTabBounds,
+        serviceTileBounds = bounds.serviceTileBounds,
+    )
+    val hasActiveCoach = activeCoachStep != null
+    var coachReady by remember { mutableStateOf(false) }
+    LaunchedEffect(hasActiveCoach) {
+        if (hasActiveCoach) {
+            kotlinx.coroutines.delay(340L)
+            coachReady = true
+        } else {
+            coachReady = false
+        }
+    }
+    val preferredFace = if (coachReady && activeCoachStep?.id == "home_xuexitong_login") 0 else null
+    LaunchedEffect(preferredFace) {
+        onNoticePreferredFaceChanged(preferredFace)
+    }
+
+    com.fengkao.timetable.ui.welcome.SpotlightCoachmarkOverlay(
+        visible = coachReady && activeCoachStep != null,
+        step = activeCoachStep,
+        onPrimaryAction = {
+            val stage = com.fengkao.timetable.data.local.HomeCoachStage
+            when (activeCoachStep?.id) {
+                "home_teaching_login" -> {
+                    viewModel.setHomeCoachStage(stage.WAITING_TEACHING_LOGIN)
+                    viewModel.requestTeachingLogin()
+                }
+                "home_xuexitong_login" -> {
+                    viewModel.setHomeCoachStage(stage.WAITING_XUEXITONG_LOGIN)
+                    viewModel.requestXuexitongLogin()
+                }
+                "home_service_tab" -> {
+                    viewModel.setTab(1)
+                    viewModel.setHomeCoachStage(stage.SERVICE_SHOWER)
+                }
+                else -> {
+                    // 服务页 6 项仅展示「我知道了」，点击依次滑向下一项直至完成
+                    viewModel.setHomeCoachStage(stage.nextServiceStage(coachStage))
+                }
+            }
+        },
+        onSecondaryAction = {
+            viewModel.setHomeCoachStage(
+                com.fengkao.timetable.data.local.HomeCoachStage.stageOnSecondaryAction(coachStage, xuexitong.loggedIn)
+            )
+        },
+        onBackDismiss = {
+            viewModel.setHomeCoachStage(
+                com.fengkao.timetable.data.local.HomeCoachStage.stageOnBackDismiss(coachStage)
+            )
+        },
+    )
 }
 
 /**
@@ -228,6 +492,7 @@ private fun GlassBottomBar(
     selected: Int,
     onTabSelected: (Int) -> Unit,
     backdrop: Backdrop,
+    onServiceTabBoundsChanged: (Rect) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val tabsBackdrop = rememberLayerBackdrop()
@@ -400,7 +665,17 @@ private fun GlassBottomBar(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     TabDefs.forEach { (i, icon, label) ->
-                        SelectableTab(i, icon, label, onTabSelected, Modifier.weight(1f))
+                        val tabModifier = if (i == 1) {
+                            Modifier
+                                .weight(1f)
+                                .onGloballyPositioned { coords ->
+                                    val r = coords.boundsInRoot()
+                                    if (r.width > 0f && r.height > 0f) onServiceTabBoundsChanged(r)
+                                }
+                        } else {
+                            Modifier.weight(1f)
+                        }
+                        SelectableTab(i, icon, label, onTabSelected, tabModifier)
                     }
                 }
 
@@ -520,5 +795,114 @@ private fun SelectableTab(
         icon,
         label,
         modifier.clickable(interactionSource = interaction, indication = null) { onSelected(index) },
+    )
+}
+
+private fun serviceCoachTileIdOf(stage: Int): String? = when (stage) {
+    com.fengkao.timetable.data.local.HomeCoachStage.SERVICE_SHOWER -> "shower"
+    com.fengkao.timetable.data.local.HomeCoachStage.SERVICE_LAUNDRY -> "laundry"
+    com.fengkao.timetable.data.local.HomeCoachStage.SERVICE_PARCEL -> "parcel"
+    com.fengkao.timetable.data.local.HomeCoachStage.SERVICE_MAP -> "campus_map"
+    com.fengkao.timetable.data.local.HomeCoachStage.SERVICE_REPAIR -> "repair"
+    com.fengkao.timetable.data.local.HomeCoachStage.SERVICE_ELECTRICITY -> "electricity"
+    else -> null
+}
+
+private fun buildActiveCoachStep(
+    stage: Int,
+    homeEnvReady: Boolean,
+    serviceEnvReady: Boolean,
+    teachingLoggedIn: Boolean,
+    hasAnyCourses: Boolean,
+    xuexitongLoggedIn: Boolean,
+    noticeCardBounds: Rect?,
+    serviceTabBounds: Rect?,
+    serviceTileBounds: Map<String, Rect>,
+): com.fengkao.timetable.ui.welcome.SpotlightStep? {
+    val s = com.fengkao.timetable.data.local.HomeCoachStage
+    return when (stage) {
+        s.TEACHING_PROMPT -> {
+            val bounds = noticeCardBounds ?: return null
+            if (!homeEnvReady || teachingLoggedIn || hasAnyCourses) return null
+            com.fengkao.timetable.ui.welcome.SpotlightStep(
+                id = "home_teaching_login",
+                targetBoundsInRoot = bounds,
+                cornerRadius = 20.dp,
+                cutoutPadding = 4.dp,
+                badge = "教务课表",
+                title = "登录教务系统，导入课表",
+                description = "点击上方高亮卡片登录新余学院手机门户，即可一键同步本学期全部课程。",
+                primaryLabel = "立即登录",
+                secondaryLabel = "我知道了",
+                showPrimaryArrow = true,
+            )
+        }
+        s.XUEXITONG_PROMPT -> {
+            val bounds = noticeCardBounds ?: return null
+            if (!homeEnvReady || xuexitongLoggedIn) return null
+            com.fengkao.timetable.ui.welcome.SpotlightStep(
+                id = "home_xuexitong_login",
+                targetBoundsInRoot = bounds,
+                cornerRadius = 20.dp,
+                cutoutPadding = 4.dp,
+                badge = "学习通通知",
+                title = "连接学习通，不错过通知",
+                description = if (teachingLoggedIn) {
+                    "点击上方高亮卡片登录学习通，作业截止、签到与调课异动会自动汇总在这里。"
+                } else {
+                    "上滑卡片可切换教务与学习通；点击上方即可连接学习通，自动聚合作业、签到与调课提醒。"
+                },
+                primaryLabel = "立即连接",
+                secondaryLabel = "我知道了",
+                showPrimaryArrow = true,
+            )
+        }
+        s.SERVICE_TAB_PROMPT -> {
+            val bounds = serviceTabBounds ?: return null
+            if (!homeEnvReady) return null
+            com.fengkao.timetable.ui.welcome.SpotlightStep(
+                id = "home_service_tab",
+                targetBoundsInRoot = bounds,
+                cornerRadius = 26.dp,
+                cutoutPadding = 4.dp,
+                badge = "探索更多",
+                title = "点击服务，探索校园生活",
+                description = "洗澡、洗衣、快递、地图与电费报修都汇聚在这里，带你快速认识一下。",
+                primaryLabel = "前往服务",
+                secondaryLabel = "跳过",
+                showPrimaryArrow = true,
+            )
+        }
+        s.SERVICE_SHOWER -> serviceStep(serviceEnvReady, serviceTileBounds, "shower", "1 / 6 · 洗澡", "蓝牙洗澡控水", "连接趣智校园账户后，靠近浴室热水器即可蓝牙一键开关水并查询余额。")
+        s.SERVICE_LAUNDRY -> serviceStep(serviceEnvReady, serviceTileBounds, "laundry", "2 / 6 · 洗衣", "校园洗衣提醒", "绑定智慧笑联账户，随时查看空余洗衣机、烘干机与洗鞋机，洗完自动提醒。")
+        s.SERVICE_PARCEL -> serviceStep(serviceEnvReady, serviceTileBounds, "parcel", "3 / 6 · 校园快递", "快递聚合与亮码", "自动汇总各平台取件码与驿站信息，支持淘宝、京东、拼多多、菜鸟一键亮码取件。")
+        s.SERVICE_MAP -> serviceStep(serviceEnvReady, serviceTileBounds, "campus_map", "4 / 6 · 校园地图", "2D / 3D 校园地图", "内置新余学院实景建筑检索与校内步行路线规划，课表上课地点可一键直达。")
+        s.SERVICE_REPAIR -> serviceStep(serviceEnvReady, serviceTileBounds, "repair", "5 / 6 · 报修", "宿舍快速报修", "内置清晰图文报修指引，宿舍水电与设施故障时按步骤即可快速直达报修入口。")
+        s.SERVICE_ELECTRICITY -> serviceStep(serviceEnvReady, serviceTileBounds, "electricity", "6 / 6 · 充电费", "寝室电费充值", "内置校园 e 码通图文充值指引，查宿舍电量与线上充电费一步直达。")
+        else -> null
+    }
+}
+
+private fun serviceStep(
+    envReady: Boolean,
+    boundsMap: Map<String, Rect>,
+    id: String,
+    badge: String,
+    title: String,
+    description: String,
+): com.fengkao.timetable.ui.welcome.SpotlightStep? {
+    if (!envReady) return null
+    val bounds = boundsMap[id] ?: return null
+    return com.fengkao.timetable.ui.welcome.SpotlightStep(
+        id = "service_coach_$id",
+        targetBoundsInRoot = bounds,
+        cornerRadius = 18.dp,
+        cutoutPadding = 6.dp,
+        badge = badge,
+        title = title,
+        description = description,
+        primaryLabel = "我知道了",
+        secondaryLabel = null,
+        showPrimaryArrow = false,
     )
 }

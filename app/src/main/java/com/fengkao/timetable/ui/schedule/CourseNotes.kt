@@ -48,12 +48,17 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.fengkao.timetable.notify.BackgroundHealth
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,6 +74,7 @@ import androidx.compose.ui.unit.sp
 import com.fengkao.timetable.data.model.CourseNote
 import com.fengkao.timetable.data.model.NoteKind
 import com.fengkao.timetable.ui.glass.liquidPress
+import com.fengkao.timetable.ui.theme.BrandGreen
 import com.fengkao.timetable.ui.theme.GlassControlColor
 import com.fengkao.timetable.ui.theme.GlassEdge
 import com.fengkao.timetable.ui.theme.InkDark
@@ -563,13 +569,38 @@ fun NoteEditorSheet(
                         },
                     )
                 }
+                val lifecycleOwner = LocalLifecycleOwner.current
+                var exactAlarmGranted by remember { mutableStateOf(BackgroundHealth.isExactAlarmGranted(context)) }
+                DisposableEffect(lifecycleOwner, context) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME) {
+                            exactAlarmGranted = BackgroundHealth.isExactAlarmGranted(context)
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                }
                 Spacer(Modifier.height(6.dp))
-                Text(
-                    "到点会发一条系统通知",
-                    fontSize = 11.sp,
-                    lineHeight = 15.sp,
-                    color = InkGray,
-                )
+                if (exactAlarmGranted) {
+                    Text(
+                        "到点会通过精确闹钟发送系统通知",
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = InkGray,
+                    )
+                } else {
+                    Text(
+                        "未授予精确闹钟权限，到点提醒可能延迟 · 点此去开启",
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = BrandGreen,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { BackgroundHealth.openExactAlarmSettings(context) }
+                            .padding(vertical = 2.dp),
+                    )
+                }
             }
 
             Spacer(Modifier.height(16.dp))

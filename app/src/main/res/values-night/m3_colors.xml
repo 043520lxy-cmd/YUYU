@@ -1,38 +1,59 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 课表 Widget 色板（深色：主色提亮、浅底换深容器） -->
+<!-- 余屿桌面小组件统一色板（深色：深炭底卡 + 提亮语义字 + 饱和实色行动按钮） -->
 <resources>
-    <color name="w_card">#1D1C1F</color>
-    <color name="w_text">#E6E1E5</color>
-    <color name="w_text2">#C5C7CD</color>
-    <color name="w_text3">#8A8F99</color>
-    <color name="w_divider">#2C2D31</color>
-    <color name="w_weather">#55B1F3</color>
-    <color name="w_check_gray">#8A8F99</color>
+    <color name="w_card">#1C1C20</color>
+    <color name="w_text">#F2F2F7</color>
+    <color name="w_text2">#C7C7CC</color>
+    <color name="w_text3">#8E8E93</color>
+    <color name="w_divider">#2C2C32</color>
+    <color name="w_weather">#60A5FA</color>
+    <color name="w_weather_sun">#FBBF24</color>
+    <color name="w_weather_cloud">#94A3B8</color>
+    <color name="w_weather_rain">#60A5FA</color>
+    <color name="w_weather_snow">#7DD3FC</color>
+    <color name="w_check_gray">#8E8E93</color>
 
+    <!-- 森屿绿 -->
     <color name="w_green">#5BC878</color>
-    <color name="w_green_badge">#1C3A26</color>
-    <color name="w_green_soft">#16281C</color>
+    <color name="w_green_badge">#1A3A25</color>
+    <color name="w_green_soft">#142A1C</color>
+    <color name="w_green_cta">#2E9B50</color>
 
+    <!-- 余屿蓝 -->
     <color name="w_blue">#7DA9F5</color>
-    <color name="w_blue_num">#A8C7FA</color>
-    <color name="w_blue_badge">#1D3050</color>
-    <color name="w_blue_soft">#141F30</color>
+    <color name="w_blue_num">#9AC0FF</color>
+    <color name="w_blue_badge">#1A3354</color>
+    <color name="w_blue_soft">#142338</color>
+    <color name="w_blue_cta">#3B74C4</color>
 
-    <color name="w_orange">#FFA940</color>
-    <color name="w_orange_badge">#4A3208</color>
-    <color name="w_orange_soft">#2B1F0B</color>
+    <!-- 珊瑚橙 -->
+    <color name="w_coral">#F5A98E</color>
+    <color name="w_coral_badge">#42271F</color>
+    <color name="w_coral_soft">#2E1C17</color>
+    <color name="w_coral_cta">#D66342</color>
 
+    <!-- 暖琥珀 -->
+    <color name="w_orange">#FFB74D</color>
+    <color name="w_orange_badge">#453010</color>
+    <color name="w_orange_soft">#2D200C</color>
+    <color name="w_orange_cta">#E08B1F</color>
+
+    <!-- 警示红 -->
     <color name="w_red">#F28079</color>
     <color name="w_red_badge">#4A211E</color>
     <color name="w_red_soft">#2B1514</color>
+    <color name="w_red_cta">#DC4B41</color>
 
-    <color name="w_purple">#A99BE8</color>
-    <color name="w_purple_badge">#322E4E</color>
-    <color name="w_purple_soft">#211E33</color>
+    <!-- 丁香紫 -->
+    <color name="w_purple">#C1A6FF</color>
+    <color name="w_purple_badge">#33264F</color>
+    <color name="w_purple_soft">#241C38</color>
+    <color name="w_purple_cta">#8561DC</color>
 
-    <color name="w_gray">#9AA0A6</color>
-    <color name="w_gray_badge">#2E3136</color>
-    <color name="w_gray_soft">#232528</color>
+    <!-- 中性灰 -->
+    <color name="w_gray">#9CA3AF</color>
+    <color name="w_gray_badge">#2C2E35</color>
+    <color name="w_gray_soft">#24262C</color>
 
     <color name="w_dot0">#5BC878</color>
     <color name="w_dot1">#7DA9F5</color>

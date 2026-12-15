@@ -33,8 +33,8 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.fengkao.timetable.ui.navigation.LocalPageActive
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.fengkao.timetable.ui.theme.*
+import com.fengkao.timetable.ui.scan.createQrScanOptions
 import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
 
 @Composable
 fun WaterScreen(model: WaterViewModel = viewModel(), embedded: Boolean = false) {
@@ -57,8 +57,7 @@ private fun WaterScreenContent(model: WaterViewModel, embedded: Boolean) {
     val context = LocalContext.current
     var manual by rememberSaveable { mutableStateOf(false) }
     val scanner = rememberLauncherForActivityResult(ScanContract()) { it.contents?.let { code -> model.bind(code, fromScan = true) } }
-    fun scan() { scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-        .setPrompt("扫描饮水设备二维码").setBeepEnabled(false).setOrientationLocked(false)) }
+    fun scan() { scanner.launch(createQrScanOptions("扫描饮水设备二维码")) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (it) scan() else model.message("未开启相机权限，可手动输入设备编号")
     }

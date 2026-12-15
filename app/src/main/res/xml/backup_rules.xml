@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- 安装标识必须按设备独立生成，禁止随系统备份跨设备复制 -->
+    <exclude domain="sharedpref" path="yuyu_install_id.xml" />
+    <exclude domain="file" path="apk_updates" />
+    <exclude domain="file" path="feedback_staging" />
+</full-backup-content>

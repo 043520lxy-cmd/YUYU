@@ -27,6 +27,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.fengkao.timetable.ui.glass.liquidPress
 import com.fengkao.timetable.ui.theme.BrandGreen
 import com.fengkao.timetable.ui.theme.BrandGreenSoft
 import com.fengkao.timetable.ui.theme.InkDark
@@ -195,8 +196,7 @@ private fun ServiceIconTileRaw(
 ) {
     Column(
         modifier = modifier
-            .clip(RoundedRectangle(14.dp, RoundedCornerStyle.Continuous))
-            .clickable(onClick = onClick)
+            .liquidPress(pressedScale = 0.94f, onClick = onClick)
             .padding(vertical = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {

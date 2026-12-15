@@ -1,449 +1,536 @@
 ﻿package com.fengkao.timetable.ui.welcome
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.ArrowForward
-import androidx.compose.material.icons.outlined.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
-import com.fengkao.timetable.R
-import kotlinx.coroutines.delay
-import com.fengkao.timetable.data.TermCalculator
-import com.fengkao.timetable.ui.MainUiState
 import com.fengkao.timetable.ui.MainViewModel
-import com.fengkao.timetable.ui.login.TeachingLoginForm
-import com.fengkao.timetable.ui.navigation.LocalPredictiveBack
-import com.fengkao.timetable.ui.navigation.PageStack
-import com.fengkao.timetable.ui.navigation.PageMotion
-import com.fengkao.timetable.ui.profile.*
-import com.fengkao.timetable.ui.shower.ShowerLogin
-import com.fengkao.timetable.ui.shower.ShowerViewModel
-import com.fengkao.timetable.ui.theme.*
-import com.fengkao.timetable.ui.water.LifeCard
-import com.fengkao.timetable.ui.water.LifeTheme
-import com.fengkao.timetable.ui.water.ServiceMessage
-import com.fengkao.timetable.ui.water.WaterLogin
-import com.fengkao.timetable.ui.water.WaterViewModel
-import com.fengkao.timetable.ui.xuexitong.XuexitongLogin
-import com.fengkao.timetable.ui.xuexitong.XuexitongNotificationPermissionEffect
-import com.fengkao.timetable.ui.xuexitong.XuexitongViewModel
+import com.fengkao.timetable.ui.glass.GlassElevation
+import com.fengkao.timetable.ui.glass.liquidGlassSurface
+import com.fengkao.timetable.ui.glass.liquidPress
+import com.fengkao.timetable.ui.theme.BrandGreen
+import com.fengkao.timetable.ui.theme.GlassEdge
+import com.fengkao.timetable.ui.theme.InkDark
+import com.fengkao.timetable.ui.theme.InkMid
+import com.fengkao.timetable.ui.theme.IsDark
+import com.fengkao.timetable.ui.theme.appBackground
+import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.kyant.shapes.Capsule
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.floor
 
-private enum class WelcomeStep(val label: String, val title: String, val subtitle: String) {
-    INTRO("欢迎", "余屿", "连接学校教务，自动同步课表，离线查看每周课程。"),
-    TEACHING("教务", "连接教务账户", "在学校手机门户登录后导入个人课表。"),
-    SERVICES("服务", "连接校园服务", "喝水、洗澡与学习通账户分别管理，选择你需要的服务。"),
-    PREFERENCES("偏好", "按你的习惯看课表", "调整常用设置，之后也能在“我的”里修改。"),
-    READY("完成", "设置好了", "你的校园日常，准备就绪。"),
+private enum class WelcomeSlide(
+    val title: String,
+    val subtitle: String,
+    val primaryGlow: Color,
+    val secondaryGlow: Color,
+) {
+    BRAND(
+        title = "余屿",
+        subtitle = "专为新余学院打造，把课表与校园日常收进一处。",
+        primaryGlow = Color(0xFFC4553A),
+        secondaryGlow = Color(0xFF174B8E),
+    ),
+    TIMETABLE(
+        title = "课表与通知，一目了然",
+        subtitle = "教务同步、画布排课与笔记提醒，学习通异动即时联动。",
+        primaryGlow = Color(0xFF174B8E),
+        secondaryGlow = Color(0xFF4A8FE7),
+    ),
+    SERVICES(
+        title = "抬手之间，生活尽在掌握",
+        subtitle = "洗澡控水、直饮接水、空机洗衣与电费报修一站聚合。",
+        primaryGlow = Color(0xFFC4553A),
+        secondaryGlow = Color(0xFF2B6CB0),
+    ),
+    PARCELS(
+        title = "快递汇一处，取件快一步",
+        subtitle = "自动聚合各平台取件码，常用取件身份码一触即亮。",
+        primaryGlow = Color(0xFF6B42C6),
+        secondaryGlow = Color(0xFF3F51B5),
+    ),
+    MAP(
+        title = "立体校园，去哪都顺路",
+        subtitle = "2D / 3D 校园地图检索楼宇与路线，课表地点一键直达。",
+        primaryGlow = Color(0xFFC4553A),
+        secondaryGlow = Color(0xFF1F7A4D),
+    ),
+    WIDGETS_PRIVACY(
+        title = "装进桌面，也守住隐私",
+        subtitle = "桌面小组件抬眼即用；所有凭据均在本地加密，直连官网。",
+        primaryGlow = Color(0xFF174B8E),
+        secondaryGlow = Color(0xFF1F7A4D),
+    ),
 }
 
 @Composable
 fun WelcomeScreen(mainModel: MainViewModel) {
     val main by mainModel.state.collectAsStateWithLifecycle()
-    // Same activity-scoped models as the bottom navigation and account settings.
-    val waterModel: WaterViewModel = viewModel()
-    val showerModel: ShowerViewModel = viewModel()
-    val xuexitongModel: XuexitongViewModel = viewModel()
-    val water by waterModel.state.collectAsStateWithLifecycle()
-    val shower by showerModel.state.collectAsStateWithLifecycle()
-    val xuexitong by xuexitongModel.state.collectAsStateWithLifecycle()
-    XuexitongNotificationPermissionEffect(xuexitongModel)
-    var step by rememberSaveable { mutableIntStateOf(main.settings.welcomeStep) }
-    var service by rememberSaveable { mutableStateOf<String?>(null) }
-    var editor by rememberSaveable { mutableStateOf<String?>(null) }
-    val holder = rememberSaveableStateHolder()
-    val keyboard = LocalSoftwareKeyboardController.current
-    val busy = main.loginBusy || main.welcomeSaving ||
-        water.busy || shower.busy || xuexitong.busy
+    val slides = WelcomeSlide.entries
+    val initialPage = main.settings.welcomeStep.coerceIn(0, slides.lastIndex)
+    val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { slides.size })
+    val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val ambientBackdrop = rememberLayerBackdrop()
 
-    fun go(next: Int) {
-        keyboard?.hide()
-        service = null
-        step = next.coerceIn(0, WelcomeStep.entries.lastIndex)
-        mainModel.setWelcomeStep(step)
-    }
-    fun back() {
-        keyboard?.hide()
-        if (!main.loginBusy && !main.welcomeSaving) {
-            if (service != null) service = null else go(step - 1)
+    var settledInitialized by remember { mutableStateOf(false) }
+    LaunchedEffect(pagerState.settledPage) {
+        if (settledInitialized) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        } else {
+            settledInitialized = true
+        }
+        if (pagerState.settledPage != main.settings.welcomeStep) {
+            mainModel.setWelcomeStep(pagerState.settledPage)
         }
     }
-    LaunchedEffect(water.loggedIn, shower.loggedIn, xuexitong.loggedIn) {
-        if ((service == "water" && water.loggedIn) ||
-            (service == "shower" && shower.loggedIn) ||
-            (service == "xuexitong" && xuexitong.loggedIn)
+
+    val isLastPage = pagerState.currentPage == slides.lastIndex
+    BackHandler(enabled = pagerState.currentPage > 0 || main.welcomeReopened) {
+        if (main.welcomeSaving) return@BackHandler
+        if (pagerState.currentPage > 0) {
+            scope.launch {
+                pagerState.animateScrollToPage(
+                    page = pagerState.currentPage - 1,
+                    animationSpec = tween(420, easing = FastOutSlowInEasing),
+                )
+            }
+        } else if (main.welcomeReopened) {
+            mainModel.finishWelcome()
+        }
+    }
+
+    val continuousPage = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+        .coerceIn(0f, slides.lastIndex.toFloat())
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(appBackground()),
+    ) {
+        // 1) 克制纯净的柔光氛围背景（无杂乱点阵）
+        AmbientWelcomeGlow(
+            continuousPage = continuousPage,
+            slides = slides,
+            modifier = Modifier
+                .fillMaxSize()
+                .layerBackdrop(ambientBackdrop),
+        )
+
+        // 2) 全居中中轴对称主体结构
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                .navigationBarsPadding(),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            service = null
-        }
-    }
-
-    val pages = WelcomeStep.entries.take(step + 1).map { it.name } + listOfNotNull(service)
-    LifeTheme {
-        CompositionLocalProvider(LocalPredictiveBack provides main.settings.predictiveBack) {
-            val isService = service != null
-            val current = WelcomeStep.entries[step]
-            val canContinue = !busy && (current != WelcomeStep.TEACHING ||
-                main.loggedIn)
-            WelcomeLayout(
-                step = current,
-                onBack = if (current == WelcomeStep.INTRO) null else ::back,
-                backEnabled = !main.loginBusy && !main.welcomeSaving,
-                nextLabel = when {
-                    isService -> "返回账户列表"
-                    current == WelcomeStep.INTRO -> "开始设置"
-                    current == WelcomeStep.READY -> if (main.loggedIn) "开始使用" else "完成并去登录"
-                    else -> "下一步"
+            // 顶部：仅保留右上角轻量化「跳过」（去掉左上角文字）
+            WelcomeSkipBar(
+                backdrop = ambientBackdrop,
+                visible = !isLastPage,
+                enabled = !main.welcomeSaving,
+                onSkip = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    mainModel.finishWelcome()
                 },
-                nextEnabled = if (isService) !busy else canContinue,
+            )
+
+            // 中央全屏横向画廊（带切页关键帧放大缩小转场 + 页内镜头推拉）
+            HorizontalPager(
+                state = pagerState,
+                beyondViewportPageCount = 1,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) { pageIndex ->
+                val slide = slides[pageIndex]
+                val pageOffset = (pagerState.currentPage - pageIndex) + pagerState.currentPageOffsetFraction
+                val absOffset = abs(pageOffset).coerceIn(0f, 1f)
+                val isCurrent = pagerState.currentPage == pageIndex
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    // 上半区：统一 1:1 恒定正方形舞台（切页柔和淡入淡出与轻微软视差，去掉生硬整图缩放）
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .graphicsLayer {
+                                val gentleScale = 1f - 0.04f * absOffset
+                                scaleX = gentleScale
+                                scaleY = gentleScale
+                                alpha = (1f - absOffset * 0.85f).coerceIn(0f, 1f)
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        when (slide) {
+                            WelcomeSlide.BRAND -> BrandHeroStage(isCurrent = isCurrent)
+                            WelcomeSlide.TIMETABLE -> TimetableStage(isCurrent = isCurrent)
+                            WelcomeSlide.SERVICES -> ServicesStage(isCurrent = isCurrent)
+                            WelcomeSlide.PARCELS -> ParcelStage(isCurrent = isCurrent)
+                            WelcomeSlide.MAP -> CampusMapStage(isCurrent = isCurrent)
+                            WelcomeSlide.WIDGETS_PRIVACY -> WidgetsPrivacyStage(isCurrent = isCurrent)
+                        }
+                    }
+
+                    // 下半区：居中极简标题与一句话副文案
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .padding(top = 12.dp, bottom = 14.dp)
+                            .graphicsLayer {
+                                alpha = (1f - absOffset * 1.35f).coerceIn(0f, 1f)
+                                translationY = absOffset * 8.dp.toPx()
+                            },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = slide.title,
+                            fontSize = if (slide == WelcomeSlide.BRAND) 32.sp else 25.sp,
+                            lineHeight = if (slide == WelcomeSlide.BRAND) 40.sp else 33.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.3).sp,
+                            textAlign = TextAlign.Center,
+                            color = InkDark,
+                        )
+                        Text(
+                            text = slide.subtitle,
+                            fontSize = 14.5.sp,
+                            lineHeight = 22.sp,
+                            textAlign = TextAlign.Center,
+                            color = InkMid,
+                        )
+                    }
+                }
+            }
+
+            // 错误提示（若有）
+            main.welcomeError?.let { err ->
+                Text(
+                    text = err,
+                    color = MaterialTheme.colorScheme.error,
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 28.dp, vertical = 4.dp),
+                )
+            }
+
+            // 底部居中：弹性胶囊页码点 + 居中「下一步 / 进入余屿」主按钮
+            WelcomeCenteredFooter(
+                pageCount = slides.size,
+                continuousPage = continuousPage,
+                isLastPage = isLastPage,
                 saving = main.welcomeSaving,
-                onNext = {
-                    if (isService) { keyboard?.hide(); service = null }
-                    else if (current == WelcomeStep.READY) mainModel.finishWelcome()
-                    else go(current.ordinal + 1)
+                onDotClick = { idx ->
+                    if (!main.welcomeSaving && idx != pagerState.currentPage) {
+                        scope.launch {
+                            pagerState.animateScrollToPage(
+                                page = idx,
+                                animationSpec = tween(420, easing = FastOutSlowInEasing),
+                            )
+                        }
+                    }
                 },
-                skip = if (current == WelcomeStep.TEACHING && !main.loggedIn && !busy)
-                    ({ go(current.ordinal + 1) }) else null,
-                error = main.welcomeError,
-                servicePage = isService,
-            ) {
-                PageStack(pages, ::back, motion = PageMotion.WELCOME) { page ->
-                    holder.SaveableStateProvider(page) {
-                        val current = if (page == "water" || page == "shower" || page == "xuexitong") WelcomeStep.SERVICES else WelcomeStep.valueOf(page)
-                        WelcomeBody(step = current,
-                            title = when (page) {
-                                "water" -> "登录喝水账户"
-                                "shower" -> "登录洗澡账户"
-                                "xuexitong" -> "登录学习通账户"
-                                else -> current.title
-                            },
-                            subtitle = when (page) {
-                                "water" -> "使用慧生活798账户，登录后可绑定饮水设备。"
-                                "shower" -> "使用趣智校园账户，登录后可连接浴室热水器。"
-                                "xuexitong" -> "登录后自动汇总作业、签到与课程公告，课表页会显示通知卡片。"
-                                else -> if (current == WelcomeStep.READY && !main.loggedIn)
-                                    "偏好已保存，接下来登录教务账户即可查看课程。" else current.subtitle
-                            },
-                            isService = page == "water" || page == "shower" || page == "xuexitong",
-                        ) {
-                            when (page) {
-                                "water" -> {
-                                    WaterLogin(water, waterModel, showHeading = false, submitLabel = "登录喝水账户")
-                                    ServiceMessage(water.message, water.error)
-                                }
-                                "shower" -> {
-                                    ShowerLogin(shower, showerModel, showHeading = false, submitLabel = "登录洗澡账户")
-                                    ServiceMessage(shower.message, shower.error)
-                                }
-                                "xuexitong" -> {
-                                    XuexitongLogin(xuexitong, xuexitongModel, showHeading = false, submitLabel = "登录学习通")
-                                    ServiceMessage(xuexitong.message, xuexitong.error)
-                                }
-                                else -> when (current) {
-                                    WelcomeStep.INTRO -> WelcomeIntro()
-                                    WelcomeStep.TEACHING -> TeachingSetup(main, mainModel)
-                                    WelcomeStep.SERVICES -> {
-                                        SettingsSection {
-                                            SetupAccountItem("喝水账户", Icons.Outlined.WaterDrop,
-                                                if (water.loggedIn) maskAccount(water.phone) else "慧生活798 · 连接饮水设备",
-                                                water.loggedIn, water.busy) { service = "water" }
-                                            SettingsDivider()
-                                            SetupAccountItem("洗澡账户", Icons.Outlined.Shower,
-                                                if (shower.loggedIn) maskAccount(shower.phone) else "趣智校园 · 蓝牙开关水",
-                                                shower.loggedIn, shower.busy) { service = "shower" }
-                                            SettingsDivider()
-                                            SetupAccountItem("学习通账户", Icons.Outlined.Notifications,
-                                                if (xuexitong.loggedIn) maskAccount(xuexitong.phone) else "自动汇总作业、签到与课程公告",
-                                                xuexitong.loggedIn && !xuexitong.sessionExpired, xuexitong.busy) { service = "xuexitong" }
-                                        }
-                                    }
-                                    WelcomeStep.PREFERENCES -> {
-                                        SettingsSection {
-                                            SettingsSwitchItem("显示周末", Icons.Outlined.DateRange,
-                                                "显示周六、周日", main.settings.showWeekend,
-                                                mainModel::setShowWeekend, divider = true, subtitleColor = InkMid)
-
-                                        }
-                                        SettingsSection("学期与作息") {
-                                            val term = main.term ?: TermCalculator.autoTerm()
-                                            SettingsItem("第一周第一天", Icons.Outlined.Event,
-                                                value = mainModel.termStartOf(main.settings, term).toString(), divider = true, valueColor = InkMid) { editor = "date" }
-                                            SettingsItem("学期周数", Icons.Outlined.CalendarMonth,
-                                                value = "${main.settings.termWeeks} 周", divider = true, valueColor = InkMid) { editor = "weeks" }
-                                            SettingsItem("上课时间", Icons.Outlined.Schedule,
-                                                "查看并调整每一节课的时间") { editor = "periods" }
-                                        }
-
-                                    }
-                                    WelcomeStep.READY -> {
-                                        ReadyMark()
-                                        SettingsSection("账户连接") {
-                                            SetupStatus("教务账户", if (main.loggedIn) "已保存" else "稍后登录", main.loggedIn)
-                                            SetupStatus("喝水账户", if (water.loggedIn) "已登录" else "稍后登录", water.loggedIn)
-                                            SetupStatus("洗澡账户", if (shower.loggedIn) "已登录" else "稍后登录", shower.loggedIn)
-                                            SetupStatus("学习通账户", if (xuexitong.loggedIn) "已登录" else "稍后登录", xuexitong.loggedIn && !xuexitong.sessionExpired)
-                                        }
-                                        SettingsSection("课表偏好") {
-                                            SettingsValue("显示周末", if (main.settings.showWeekend) "开启" else "关闭", InkMid)
-                                            SettingsValue("更新方式", "手机门户导入", InkMid)
-                                            SettingsValue("学期周数", "${main.settings.termWeeks} 周", InkMid)
-                                        }
-                                        SettingsHint("喝水和洗澡设备可在对应页面的“设备管理”中绑定；学习通通知可在课程页卡片中查看。")
-                                    }
-                                }
-                            }
+                onPrimaryClick = {
+                    if (main.welcomeSaving) return@WelcomeCenteredFooter
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (isLastPage) {
+                        mainModel.finishWelcome()
+                    } else {
+                        scope.launch {
+                            pagerState.animateScrollToPage(
+                                page = pagerState.currentPage + 1,
+                                animationSpec = tween(420, easing = FastOutSlowInEasing),
+                            )
                         }
                     }
-                }
-            }
+                },
+            )
         }
-
-        ProfileEditors(editor, main.settings,
-            mainModel.termStartOf(main.settings, main.term ?: TermCalculator.autoTerm()), mainModel) { editor = null }
     }
 }
 
 @Composable
-private fun WelcomeLayout(
-    step: WelcomeStep, onBack: (() -> Unit)?, backEnabled: Boolean,
-    nextLabel: String, nextEnabled: Boolean, saving: Boolean, onNext: () -> Unit,
-    skip: (() -> Unit)?, error: String?, servicePage: Boolean, content: @Composable () -> Unit,
+private fun AmbientWelcomeGlow(
+    continuousPage: Float,
+    slides: List<WelcomeSlide>,
+    modifier: Modifier = Modifier,
 ) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) .98f else 1f, tween(if (pressed) 80 else 160), label = "welcome-button")
-    Column(Modifier.fillMaxSize().background(appBackground())
-        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-        .navigationBarsPadding().imePadding()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
-                if (onBack != null) IconButton(onClick = onBack, enabled = backEnabled) {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "上一步", tint = InkDark)
+    val dark = IsDark
+    val lower = floor(continuousPage).toInt().coerceIn(0, slides.lastIndex)
+    val upper = (lower + 1).coerceAtMost(slides.lastIndex)
+    val frac = (continuousPage - lower).coerceIn(0f, 1f)
+
+    val primary = lerp(slides[lower].primaryGlow, slides[upper].primaryGlow, frac)
+    val secondary = lerp(slides[lower].secondaryGlow, slides[upper].secondaryGlow, frac)
+
+    Canvas(modifier.background(appBackground())) {
+        val w = size.width
+        val h = size.height
+        val drift = (continuousPage / slides.lastIndex.coerceAtLeast(1))
+
+        val pCenter = Offset(
+            x = w * (0.34f + 0.32f * drift),
+            y = h * 0.28f,
+        )
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    primary.copy(alpha = if (dark) 0.22f else 0.12f),
+                    primary.copy(alpha = if (dark) 0.06f else 0.03f),
+                    Color.Transparent,
+                ),
+                center = pCenter,
+                radius = w * 0.86f,
+            ),
+            radius = w * 0.86f,
+            center = pCenter,
+        )
+
+        val sCenter = Offset(
+            x = w * (0.72f - 0.36f * drift),
+            y = h * 0.44f,
+        )
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    secondary.copy(alpha = if (dark) 0.15f else 0.09f),
+                    Color.Transparent,
+                ),
+                center = sCenter,
+                radius = w * 0.72f,
+            ),
+            radius = w * 0.72f,
+            center = sCenter,
+        )
+    }
+}
+
+@Composable
+private fun WelcomeSkipBar(
+    backdrop: Backdrop,
+    visible: Boolean,
+    enabled: Boolean,
+    onSkip: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 10.dp)
+            .height(38.dp),
+        contentAlignment = Alignment.CenterEnd,
+    ) {
+        AnimatedVisibility(
+            visible = visible,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(160)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .liquidPress(enabled = enabled, pressedScale = 0.94f, onClick = onSkip)
+                    .liquidGlassSurface(
+                        backdrop = backdrop,
+                        elevation = GlassElevation.Control,
+                        lensDp = 10.dp,
+                        chromatic = false,
+                        corner = null,
+                        shadowAlpha = 0f,
+                        highlightAlpha = if (IsDark) 0f else 0.70f,
+                        edgeColor = if (IsDark) Color.White.copy(alpha = 0.12f) else GlassEdge,
+                    )
+                    .clip(Capsule())
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "跳过",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = InkMid,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WelcomeCenteredFooter(
+    pageCount: Int,
+    continuousPage: Float,
+    isLastPage: Boolean,
+    saving: Boolean,
+    onDotClick: (Int) -> Unit,
+    onPrimaryClick: () -> Unit,
+) {
+    val buttonWidth by animateDpAsState(
+        targetValue = if (isLastPage) 224.dp else 196.dp,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+        label = "welcome-btn-width",
+    )
+    val buttonColor = if (IsDark) Color(0xFF2866C6) else BrandGreen
+    val shadowSpot = if (IsDark) Color(0xFF2866C6).copy(alpha = 0.42f) else BrandGreen.copy(alpha = 0.28f)
+    val label = if (isLastPage) "进入余屿" else "下一步"
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        WelcomePageIndicator(
+            pageCount = pageCount,
+            continuousPage = continuousPage,
+            onDotClick = onDotClick,
+        )
+
+        Spacer(Modifier.height(18.dp))
+
+        Box(
+            modifier = Modifier
+                .width(buttonWidth)
+                .height(54.dp)
+                .liquidPress(enabled = !saving, pressedScale = 0.95f, onClick = onPrimaryClick)
+                .shadow(elevation = 14.dp, shape = Capsule(), ambientColor = shadowSpot, spotColor = shadowSpot)
+                .clip(Capsule())
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            lerp(buttonColor, Color.White, 0.08f),
+                            buttonColor,
+                        )
+                    )
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (saving) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    strokeWidth = 2.dp,
+                    color = Color.White,
+                )
+            } else {
+                AnimatedContent(
+                    targetState = label,
+                    transitionSpec = {
+                        (fadeIn(tween(200)) + scaleIn(tween(220), initialScale = 0.92f)) togetherWith
+                            (fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 1.05f))
+                    },
+                    label = "welcome-cta-label",
+                ) { text ->
+                    Text(
+                        text = text,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.4.sp,
+                        color = Color.White,
+                    )
                 }
             }
-            Text("初次设置", color = InkMid, fontSize = 13.sp, modifier = Modifier.weight(1f))
-            Text("${step.ordinal + 1} / ${WelcomeStep.entries.size}", color = InkMid, fontSize = 12.sp)
-        }
-        WelcomeProgressBar(step)
-        Box(Modifier.weight(1f).fillMaxWidth()) { content() }
-        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 8.dp, bottom = 16.dp)) {
-            if (error != null) Text(error, color = MaterialTheme.colorScheme.error, fontSize = 12.sp,
-                modifier = Modifier.padding(bottom = 8.dp))
-            Button(onClick = onNext, enabled = nextEnabled, interactionSource = interaction,
-                modifier = Modifier.fillMaxWidth().height(52.dp).graphicsLayer { scaleX = scale; scaleY = scale },
-                shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)) {
-                if (saving) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
-                else {
-                    AnimatedContent(nextLabel, transitionSpec = {
-                        fadeIn(tween(140)) togetherWith fadeOut(tween(100))
-                    }, label = "welcome-action-label") { label ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(label, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                            Spacer(Modifier.width(10.dp))
-                            Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(18.dp))
-                        }
-                    }
-                }
-            }
-            Box(Modifier.fillMaxWidth().height(44.dp), contentAlignment = Alignment.Center) {
-                if (skip != null) TextButton(onClick = skip) { Text("暂时跳过", color = InkMid) }
-                else {
-                    val hint = when {
-                        servicePage -> "可以稍后登录"
-                        step == WelcomeStep.SERVICES -> "可跳过，之后也能添加"
-                        step == WelcomeStep.READY -> "之后可在“我的”中修改设置"
-                        else -> null
-                    }
-                    if (hint != null) Text(hint, color = InkMid, fontSize = 12.sp)
-                }
-            }
         }
     }
 }
 
 @Composable
-private fun WelcomeProgressBar(step: WelcomeStep) {
-    val position by animateFloatAsState(step.ordinal.toFloat(), tween(360, easing = FastOutSlowInEasing), label = "welcome-step-marker")
-    Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val width = (maxWidth - 24.dp) / WelcomeStep.entries.size
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                WelcomeStep.entries.forEach { _ ->
-                    Box(Modifier.width(width).height(3.dp).clip(CircleShape).background(Hairline))
-                }
-            }
-            Box(Modifier.offset(x = (width + 6.dp) * position).width(width).height(3.dp)
-                .clip(CircleShape).background(BrandGreen))
-        }
-        Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            WelcomeStep.entries.forEach { item -> Text(item.label, Modifier.weight(1f),
-                color = if (item == step) BrandGreen else InkMid, textAlign = TextAlign.Center,
-                fontSize = 12.sp, fontWeight = if (item == step) FontWeight.SemiBold else FontWeight.Normal) }
-        }
-    }
-}
+private fun WelcomePageIndicator(
+    pageCount: Int,
+    continuousPage: Float,
+    onDotClick: (Int) -> Unit,
+) {
+    val activeColor = WelcomeAccentBlue
+    val idleColor = if (IsDark) Color.White.copy(alpha = 0.22f) else Color(0xFF174B8E).copy(alpha = 0.18f)
 
-@Composable
-private fun WelcomeBody(step: WelcomeStep, title: String, subtitle: String, isService: Boolean,
-    content: @Composable ColumnScope.() -> Unit) {
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val centered = !isService && step == WelcomeStep.INTRO
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = maxHeight)
-            .padding(horizontal = 24.dp, vertical = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp, if (centered) Alignment.CenterVertically else Alignment.Top)) {
-            if (step != WelcomeStep.INTRO) Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(title, color = InkDark, fontSize = 27.sp, lineHeight = 34.sp, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f))
-                    if (step == WelcomeStep.SERVICES && !isService) Text("可选", color = BrandGreen, fontSize = 12.sp,
-                        modifier = Modifier.clip(RoundedCornerShape(20.dp)).background(BrandGreenSoft).padding(horizontal = 10.dp, vertical = 5.dp))
-                }
-                Text(subtitle, color = InkMid, fontSize = 14.sp, lineHeight = 22.sp)
-            }
-            content()
-        }
-    }
-}
-
-@Composable
-private fun WelcomeIntro() {
-    IntroReveal(0, scale = true) {
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Image(painterResource(R.drawable.ic_yuyu_logo), "余屿图标", modifier = Modifier.size(128.dp))
-        }
-    }
-    IntroReveal(70) {
-        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(WelcomeStep.INTRO.title, color = InkDark, fontSize = 28.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold,
-                modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-            Text(WelcomeStep.INTRO.subtitle, color = InkMid, fontSize = 14.sp, lineHeight = 22.sp,
-                modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-        }
-    }
-    IntroReveal(140) {
-        SettingsSection {
-            WelcomeFeature("课程", "教务同步与课表", Icons.Outlined.CalendarMonth)
-            WelcomeFeature("喝水", "绑定常用饮水设备", Icons.Outlined.WaterDrop)
-            WelcomeFeature("洗澡", "蓝牙连接浴室热水器", Icons.Outlined.Shower)
-        }
-    }
-}
-
-@Composable
-private fun IntroReveal(delayMillis: Long, scale: Boolean = false, content: @Composable () -> Unit) {
-    var appeared by rememberSaveable { mutableStateOf(false) }
-    val reveal = remember { Animatable(if (appeared) 1f else 0f) }
-    LaunchedEffect(Unit) {
-        if (!appeared) {
-            appeared = true
-            delay(delayMillis)
-            reveal.animateTo(1f, tween(360, easing = FastOutSlowInEasing))
-        }
-    }
-    Box(Modifier.fillMaxWidth().graphicsLayer {
-        alpha = reveal.value
-        translationY = (1f - reveal.value) * 16.dp.toPx()
-        scaleX = if (scale) .96f + .04f * reveal.value else 1f
-        scaleY = scaleX
-    }) { content() }
-}
-
-@Composable
-private fun WelcomeFeature(title: String, detail: String, icon: ImageVector) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        Icon(icon, null, tint = BrandGreen, modifier = Modifier.size(22.dp))
-        Text(title, color = InkDark, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-        Text(detail, color = InkMid, fontSize = 13.sp, lineHeight = 20.sp, modifier = Modifier.weight(1f))
-    }
-}
-
-@Composable
-private fun TeachingSetup(state: MainUiState, model: MainViewModel) {
-    when {
-        state.loggedIn -> {
-            LifeCard {
-                Icon(Icons.Outlined.CheckCircle, null, tint = BrandGreen, modifier = Modifier.size(36.dp))
-                Spacer(Modifier.height(12.dp))
-                Text(if (state.schedule != null) "教务账户已连接" else "教务账户已保存",
-                    color = InkDark, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                Text(state.schedule?.student?.name?.takeIf { it.isNotBlank() } ?: maskAccount(state.settings.account),
-                    color = InkMid, modifier = Modifier.padding(top = 6.dp))
-                Text(if (state.schedule != null) "课表已同步，点击下一步继续设置。" else "稍后可在“我的 → 同步与数据”中获取课程。",
-                    color = InkGray, fontSize = 12.sp, lineHeight = 18.sp, modifier = Modifier.padding(top = 8.dp))
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        repeat(pageCount) { index ->
+            val proximity = (1f - abs(continuousPage - index)).coerceIn(0f, 1f)
+            val width = (7f + 19f * proximity).dp
+            val color = lerp(idleColor, activeColor, proximity)
+            val interaction = remember { MutableInteractionSource() }
+            Box(
+                modifier = Modifier
+                    .height(22.dp)
+                    .clickable(interactionSource = interaction, indication = null) { onDotClick(index) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(width)
+                        .height(7.dp)
+                        .clip(CircleShape)
+                        .background(color),
+                )
             }
         }
-        else -> {
-            TeachingLoginForm(model)
-            SettingsHint("输入新余学院手机门户账号密码自动同步，或选择网页导入。")
-        }
-    }
-}
-
-@Composable
-private fun SetupAccountItem(title: String, icon: ImageVector, subtitle: String,
-    connected: Boolean, busy: Boolean, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(enabled = !connected && !busy, onClick = onClick).padding(16.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Icon(icon, null, tint = BrandGreen, modifier = Modifier.size(26.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(title, color = InkDark, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-            Text(subtitle, color = InkMid, fontSize = 13.sp, lineHeight = 20.sp)
-        }
-        if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-        else if (connected) Icon(Icons.Outlined.CheckCircle, "已登录", tint = BrandGreen, modifier = Modifier.size(22.dp))
-        else Text("登录", color = BrandGreen, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-    }
-}
-
-@Composable
-private fun ReadyMark() {
-    Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-        Box(Modifier.size(80.dp), contentAlignment = Alignment.Center) {
-            Image(painterResource(R.drawable.ic_yuyu_logo), null, modifier = Modifier.size(64.dp))
-            Icon(Icons.Outlined.CheckCircle, "设置完成", tint = BrandGreen,
-                modifier = Modifier.align(Alignment.BottomEnd).size(24.dp).clip(CircleShape).background(CardWhite))
-        }
-    }
-}
-
-@Composable
-private fun SetupStatus(title: String, status: String, connected: Boolean) {
-    Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, color = InkDark, fontSize = 14.sp, modifier = Modifier.weight(1f))
-        Text(status, color = if (connected) BrandGreen else InkMid, fontSize = 13.sp)
     }
 }

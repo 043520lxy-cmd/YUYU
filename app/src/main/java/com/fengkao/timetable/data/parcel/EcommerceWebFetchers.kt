@@ -18,6 +18,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -65,11 +66,50 @@ interface PddWebOrderFetcher {
 }
 
 /**
+ * 隐藏 WebView 冷启动预热：进入校园快递页后在后台线程预加载 Chromium WebView Provider 与 CookieManager，
+ * 避免首次下拉刷新时在主线程同步加载 WebView APK / 原生库造成 150–400ms 卡顿。
+ */
+object HiddenWebViewWarmup {
+    @Volatile
+    private var warmedUp = false
+
+    suspend fun warmUpIfNeeded(context: Context) {
+        if (warmedUp) return
+        warmedUp = true
+        withContext(Dispatchers.IO) {
+            runCatching { WebSettings.getDefaultUserAgent(context.applicationContext) }
+            runCatching { CookieManager.getInstance() }
+        }
+    }
+}
+
+/**
  * 全局串行锁：避免京东与拼多多同时挂载隐藏 WebView 争抢主线程与渲染内存，
  * 同时小米和淘宝（纯 OkHttp）继续在 IO 线程并行执行，互不阻塞。
+ *
+ * 前台触发下拉刷新时，将首个隐藏 WebView 创建/挂载稍延后约 280ms，
+ * 让松手回弹弹簧动画在主线程满帧播完，避免 WebView() 构造与 DecorView 挂载抢占首帧导致松手卡顿。
  */
 private object HiddenWebViewSyncCoordinator {
     val mutex = Mutex()
+    private var lastSessionEndedAtMs: Long = 0L
+
+    suspend fun <T> withForegroundYield(
+        hasForegroundActivity: Boolean,
+        block: suspend () -> T,
+    ): T = mutex.withLock {
+        if (hasForegroundActivity) {
+            val nowMs = System.nanoTime() / 1_000_000L
+            if (nowMs - lastSessionEndedAtMs > 1_000L) {
+                delay(280L)
+            }
+        }
+        try {
+            block()
+        } finally {
+            lastSessionEndedAtMs = System.nanoTime() / 1_000_000L
+        }
+    }
 }
 
 // ============================================================================
@@ -2134,10 +2174,12 @@ class HiddenWebViewJdFetcher(
         nowMillis: Long,
         activeLocalTrackings: Set<String>,
         activeLocalOrderIds: Set<String>,
-    ): WebOrderCaptureResult = HiddenWebViewSyncCoordinator.mutex.withLock {
+    ): WebOrderCaptureResult = HiddenWebViewSyncCoordinator.withForegroundYield(
+        hasForegroundActivity = foregroundActivityProvider() != null,
+    ) {
         val listOutcome = withTimeoutOrNull(LIST_TOTAL_TIMEOUT_MS) {
             captureJdOrderListOnMain(storedCookieMap, nowMillis)
-        } ?: return@withLock WebOrderCaptureResult.Failure("京东订单页加载超时，请稍后重试")
+        } ?: return@withForegroundYield WebOrderCaptureResult.Failure("京东订单页加载超时，请稍后重试")
 
         when (listOutcome) {
             is InternalJdListResult.NeedLogin ->
@@ -2208,32 +2250,36 @@ class HiddenWebViewJdFetcher(
     private suspend fun captureJdOrderListOnMain(
         storedCookieMap: Map<String, String>,
         nowMillis: Long,
-    ): InternalJdListResult = withContext(Dispatchers.Main) {
-        suspendCancellableCoroutine { cont ->
-            val hostActivity = foregroundActivityProvider()
-            val webContext: Context = hostActivity ?: appContext
-            val webView = runCatching { WebView(webContext) }.getOrElse { err ->
-                if (cont.isActive) {
-                    cont.resume(InternalJdListResult.Failure("无法初始化京东隐藏浏览器：${err.message ?: "环境受限"}"))
+    ): InternalJdListResult {
+        // 先在 IO 线程完成 150+ 次 Cookie 清理/回写与磁盘刷新，避免在主线程产生长时间 Binder/JNI 阻塞
+        withContext(Dispatchers.IO) {
+            hydrateJdCookiesIsolated(storedCookieMap)
+        }
+        return withContext(Dispatchers.Main) {
+            suspendCancellableCoroutine { cont ->
+                val hostActivity = foregroundActivityProvider()
+                val webContext: Context = hostActivity ?: appContext
+                val webView = runCatching { WebView(webContext) }.getOrElse { err ->
+                    if (cont.isActive) {
+                        cont.resume(InternalJdListResult.Failure("无法初始化京东隐藏浏览器：${err.message ?: "环境受限"}"))
+                    }
+                    return@suspendCancellableCoroutine
                 }
-                return@suspendCancellableCoroutine
-            }
 
-            val captures = ArrayList<Pair<String, String>>()
-            var scrollStarted = false
-            var loginChallengeDetectedAt = 0L
-            var redirectedToWaitReceipt = false
-            var tappedWaitReceiptTab = false
-            var tappedAllFallbackTab = false
-            var lastOrderListData = ""
-            var lastActiveTab = ""
-            var lastEmptyDom = false
-            var lastPageHint = ""
-            var lastDomCards = 0
+                val captures = ArrayList<Pair<String, String>>()
+                var scrollStarted = false
+                var loginChallengeDetectedAt = 0L
+                var redirectedToWaitReceipt = false
+                var tappedWaitReceiptTab = false
+                var tappedAllFallbackTab = false
+                var lastOrderListData = ""
+                var lastActiveTab = ""
+                var lastEmptyDom = false
+                var lastPageHint = ""
+                var lastDomCards = 0
 
-            configureHiddenWebView(webView, resolveJdUserAgent(webView))
-            hydrateJdCookiesIsolated(webView, storedCookieMap)
-            attachOrLayoutHiddenWebView(hostActivity, webView)
+                configureHiddenWebView(webView, resolveJdUserAgent(webView))
+                attachOrLayoutHiddenWebView(hostActivity, webView)
 
             val session = HiddenWebViewSession(webView, mainHandler, cont)
             fun postDelayedManaged(delayMs: Long, action: () -> Unit) = session.postDelayed(delayMs, action)
@@ -2478,6 +2524,7 @@ class HiddenWebViewJdFetcher(
                 }
             }
         }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -2631,10 +2678,9 @@ class HiddenWebViewJdFetcher(
                 ?.takeIf { it.isNotBlank() }
         }.getOrNull() ?: DEFAULT_MOBILE_CHROME_UA
 
-    private fun hydrateJdCookiesIsolated(webView: WebView, storedCookieMap: Map<String, String>) {
+    private fun hydrateJdCookiesIsolated(storedCookieMap: Map<String, String>) {
         val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
         cm.setAcceptCookie(true)
-        cm.setAcceptThirdPartyCookies(webView, true)
 
         val liveRoot = cm.getCookie("https://jd.com").orEmpty()
         val liveHome = cm.getCookie("https://home.m.jd.com").orEmpty()
@@ -2987,10 +3033,12 @@ class HiddenWebViewPddFetcher(
         nowMillis: Long,
         activeLocalTrackings: Set<String>,
         activeLocalOrderIds: Set<String>,
-    ): WebOrderCaptureResult = HiddenWebViewSyncCoordinator.mutex.withLock {
+    ): WebOrderCaptureResult = HiddenWebViewSyncCoordinator.withForegroundYield(
+        hasForegroundActivity = foregroundActivityProvider() != null,
+    ) {
         val listOutcome = withTimeoutOrNull(LIST_TOTAL_TIMEOUT_MS) {
             capturePddOrderListOnMain(storedCookieMap, nowMillis)
-        } ?: return@withLock WebOrderCaptureResult.Failure("拼多多订单页加载超时，请稍后重试")
+        } ?: return@withForegroundYield WebOrderCaptureResult.Failure("拼多多订单页加载超时，请稍后重试")
 
         fun isTrackedLocally(rec: ParcelRecord): Boolean {
             val normNo = ParcelNormalizer.normalizeTrackingNo(rec.trackingNo)
@@ -3079,28 +3127,32 @@ class HiddenWebViewPddFetcher(
     private suspend fun capturePddOrderListOnMain(
         storedCookieMap: Map<String, String>,
         nowMillis: Long,
-    ): InternalPddListResult = withContext(Dispatchers.Main) {
-        suspendCancellableCoroutine { cont ->
-            val hostActivity = foregroundActivityProvider()
-            val webContext: Context = hostActivity ?: appContext
-            val webView = runCatching { WebView(webContext) }.getOrElse { err ->
-                if (cont.isActive) {
-                    cont.resume(InternalPddListResult.Failure("无法初始化拼多多隐藏浏览器：${err.message ?: "环境受限"}"))
+    ): InternalPddListResult {
+        // 先在 IO 线程读取 UA 并完成 Cookie 卫生回写，避免在主线程触发 IPC 与磁盘 flush 阻塞
+        val ua = withContext(Dispatchers.IO) {
+            hydratePddCookiesSafe(storedCookieMap)
+            buildCleanPddUserAgent(appContext)
+        }
+        return withContext(Dispatchers.Main) {
+            suspendCancellableCoroutine { cont ->
+                val hostActivity = foregroundActivityProvider()
+                val webContext: Context = hostActivity ?: appContext
+                val webView = runCatching { WebView(webContext) }.getOrElse { err ->
+                    if (cont.isActive) {
+                        cont.resume(InternalPddListResult.Failure("无法初始化拼多多隐藏浏览器：${err.message ?: "环境受限"}"))
+                    }
+                    return@suspendCancellableCoroutine
                 }
-                return@suspendCancellableCoroutine
-            }
 
-            val captures = ArrayList<Pair<String, String>>()
-            val tappedSubTabs = HashSet<String>()
-            var collecting = false
-            var redirectedToUnreceived = false
-            var sawRawData = false
-            var lastHref = ""
+                val captures = ArrayList<Pair<String, String>>()
+                val tappedSubTabs = HashSet<String>()
+                var collecting = false
+                var redirectedToUnreceived = false
+                var sawRawData = false
+                var lastHref = ""
 
-            val ua = buildCleanPddUserAgent(webContext)
-            configureHiddenWebView(webView, ua)
-            hydratePddCookiesSafe(webView, storedCookieMap)
-            attachOrLayoutHiddenWebView(hostActivity, webView)
+                configureHiddenWebView(webView, ua)
+                attachOrLayoutHiddenWebView(hostActivity, webView)
 
             val session = HiddenWebViewSession(webView, mainHandler, cont)
             fun postDelayedManaged(delayMs: Long, action: () -> Unit) = session.postDelayed(delayMs, action)
@@ -3304,6 +3356,7 @@ class HiddenWebViewPddFetcher(
                 }
             }
         }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -3454,10 +3507,9 @@ class HiddenWebViewPddFetcher(
      * - 实时优先：若 `mobile.yangkeduo.com` 已持有效 `PDDAccessToken` 则直接复用并镜像至 `.pinduoduo.com`；
      * - 冷启动仅向 host-only `https://mobile.yangkeduo.com` 回写并镜像至 `https://api.pinduoduo.com`。
      */
-    private fun hydratePddCookiesSafe(webView: WebView, storedCookieMap: Map<String, String>) {
+    private fun hydratePddCookiesSafe(storedCookieMap: Map<String, String>) {
         val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
         cm.setAcceptCookie(true)
-        cm.setAcceptThirdPartyCookies(webView, true)
 
         val liveMobileRaw = cm.getCookie("https://mobile.yangkeduo.com").orEmpty()
         val liveRootRaw = cm.getCookie("https://yangkeduo.com").orEmpty()
@@ -3764,6 +3816,9 @@ private fun configureHiddenWebView(webView: WebView, userAgent: String) {
         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         useWideViewPort = true
         loadWithOverviewMode = true
+        // 隐藏捕获页只读取接口 JSON 与 DOM 文本/URL，禁载网络图片可大幅减轻主线程解码与 GPU 合成负担
+        loadsImagesAutomatically = false
+        blockNetworkImage = true
         userAgentString = userAgent
     }
     runCatching {

@@ -1,6 +1,7 @@
 package com.fengkao.timetable.ui.campus
 
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.fengkao.timetable.BuildConfig
@@ -31,6 +32,49 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+sealed interface EntryLocationAction {
+    data object StartTracking : EntryLocationAction
+    data object RequestSystemPermission : EntryLocationAction
+    data object Skip : EntryLocationAction
+}
+
+sealed interface LocateClickAction {
+    data object FocusLocation : LocateClickAction
+    data object RequestSystemPermission : LocateClickAction
+    data class ShowReminderDialog(val openSettings: Boolean) : LocateClickAction
+}
+
+/**
+ * 校园地图位置权限流转策略（纯函数，便于单测）：
+ * 1. 进入地图时若尚未授权且未被系统永久拒绝，则先主动发起一次系统位置权限请求；
+ * 2. 若用户未同意，后续点击「定位到我」或顶部位置条时再次弹出明确提醒（可重新授权或跳转系统设置）。
+ */
+internal object CampusLocationPermissionPolicy {
+
+    fun decideOnMapEntry(
+        hasPermission: Boolean,
+        alreadyPromptedThisSession: Boolean,
+        hasRequestedBefore: Boolean,
+        shouldShowRationale: Boolean,
+    ): EntryLocationAction = when {
+        hasPermission -> EntryLocationAction.StartTracking
+        alreadyPromptedThisSession -> EntryLocationAction.Skip
+        !hasRequestedBefore || shouldShowRationale -> EntryLocationAction.RequestSystemPermission
+        else -> EntryLocationAction.Skip
+    }
+
+    fun decideOnLocateClick(
+        hasPermission: Boolean,
+        hasRequestedBefore: Boolean,
+        shouldShowRationale: Boolean,
+    ): LocateClickAction = when {
+        hasPermission -> LocateClickAction.FocusLocation
+        !hasRequestedBefore -> LocateClickAction.RequestSystemPermission
+        shouldShowRationale -> LocateClickAction.ShowReminderDialog(openSettings = false)
+        else -> LocateClickAction.ShowReminderDialog(openSettings = true)
+    }
+}
 
 sealed interface CameraCommand {
     val token: Long
@@ -121,12 +165,30 @@ class CampusMapViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(CampusMapUiState())
     val state: StateFlow<CampusMapUiState> = _state.asStateFlow()
 
+    private val mapPrefs by lazy {
+        app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
     private var locationJob: Job? = null
     private var headingJob: Job? = null
     private var lastRealFix: Pair<GeoPoint, Float>? = null
     private var pendingCourses: List<CourseBlock> = emptyList()
     private var roadRouter: CampusRoadRouter? = null
     private var commandSeq = 1L
+
+    var hasAutoPromptedLocationOnEntry: Boolean = false
+        private set
+
+    fun markEntryLocationPrompted() {
+        hasAutoPromptedLocationOnEntry = true
+    }
+
+    fun hasRequestedLocationPermission(): Boolean =
+        mapPrefs.getBoolean(KEY_LOCATION_PERMISSION_REQUESTED, false)
+
+    fun markLocationPermissionRequested() {
+        mapPrefs.edit().putBoolean(KEY_LOCATION_PERMISSION_REQUESTED, true).apply()
+    }
 
     init {
         loadMapData()
@@ -173,23 +235,30 @@ class CampusMapViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(todayCoursesByFeatureId = buildCourseMapping(courses, data.features)) }
     }
 
-    fun refreshPermissionState() {
+    fun refreshPermissionState(focusOnGrant: Boolean = false): Boolean {
+        val prevGranted = _state.value.hasLocationPermission
         val granted = CampusLocationTracker.hasLocationPermission(getApplication())
-        _state.update { it.copy(hasLocationPermission = granted) }
-        if (granted) {
-            startLocationTracking()
-        }
-    }
-
-    fun onPermissionResult(granted: Boolean) {
         _state.update {
             it.copy(
                 hasLocationPermission = granted,
-                hintBanner = if (granted) null else "未授予定位权限，可长按地图体验模拟定位",
+                hintBanner = if (granted && !prevGranted) null else it.hintBanner,
             )
         }
         if (granted) {
-            startLocationTracking(focusOnFirstFix = true)
+            startLocationTracking(focusOnFirstFix = focusOnGrant && !prevGranted)
+        }
+        return granted
+    }
+
+    fun onPermissionResult(granted: Boolean, focusOnGrant: Boolean = true) {
+        _state.update {
+            it.copy(
+                hasLocationPermission = granted,
+                hintBanner = if (granted) null else "未授予定位权限，点击定位按钮可再次开启，或长按地图体验模拟定位",
+            )
+        }
+        if (granted) {
+            startLocationTracking(focusOnFirstFix = focusOnGrant)
         }
     }
 
@@ -603,5 +672,10 @@ class CampusMapViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         stopLocationTracking()
         super.onCleared()
+    }
+
+    private companion object {
+        const val PREFS_NAME = "campus_map_prefs"
+        const val KEY_LOCATION_PERMISSION_REQUESTED = "location_permission_requested"
     }
 }

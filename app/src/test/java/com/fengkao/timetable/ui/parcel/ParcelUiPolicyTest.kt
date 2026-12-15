@@ -23,10 +23,8 @@ import java.time.ZonedDateTime
 class ParcelUiPolicyTest {
 
     @Test
-    fun identityCodePrefs_defaultsToSafeAppJumpForPddAndPreservesCustomOrder() {
+    fun identityCodePrefs_defaultsAndPreservesCustomOrder() {
         val defaults = IdentityCodePrefs()
-        assertFalse(defaults.pddUseEmbeddedWeb)
-        assertFalse(defaults.pddWebRiskAcknowledged)
         assertTrue(defaults.autoBrighten)
         assertFalse(defaults.directJumpApp)
         assertEquals(
@@ -99,7 +97,24 @@ class ParcelUiPolicyTest {
 
     @Test
     fun identityCodeUrls_pointToVerifiedLiveEndpoints() {
-        assertTrue(TAOBAO_IDENTITY_URL.startsWith("https://market.m.taobao.com/app/cn-yz/multi-activity/authCode.html"))
+        // 淘宝必须使用自身独立的取件身份码页（last-mile-fe/end-collect-platform/identity-code），不得复用菜鸟 authCode.html
+        assertEquals(
+            "https://pages-fast.m.taobao.com/wow/z/uniapp/1011717/last-mile-fe/end-collect-platform/identity-code?source=ST_HOME_ICON",
+            TAOBAO_IDENTITY_URL,
+        )
+        assertNotEquals(TAOBAO_IDENTITY_URL, CAINIAO_WEB_IDENTITY_URL)
+        assertFalse(TAOBAO_IDENTITY_URL.contains("cn-yz/multi-activity/authCode.html"))
+        assertTrue(TAOBAO_IDENTITY_ENHANCER_JS.contains("location.origin !== 'https://pages-fast.m.taobao.com'"))
+        assertTrue(TAOBAO_IDENTITY_ENHANCER_JS.contains("/last-mile-fe/end-collect-platform/identity-code"))
+        assertTrue("pages-fast.m.taobao.com" in IdentityPlatform.TAOBAO.isolatedDomains)
+        assertTrue("pages-fast.m.taobao.com" in EcommerceSessionPlatform.TAOBAO.cookieHarvestHosts)
+        assertTrue(EcommerceSessionPlatform.TAOBAO.allowsDomain("pages-fast.m.taobao.com"))
+
+        val taobaoDeepLink = IdentityDeepLinks.buildTaobaoIdentityDeepLink()
+        assertTrue(taobaoDeepLink.startsWith("taobao://m.taobao.com/tbopen/index.html?h5Url="))
+        assertTrue(taobaoDeepLink.contains("pages-fast.m.taobao.com"))
+        assertFalse(taobaoDeepLink.contains("authCode.html"))
+
         assertTrue(CAINIAO_WEB_IDENTITY_URL.startsWith("https://market.m.taobao.com/app/cn-yz/multi-activity/authCode.html"))
         assertEquals("https://mobile.yangkeduo.com/mdkd/identificationCode", PDD_WEB_PICKUP_URL)
         assertEquals("https://mobile.yangkeduo.com/mdkd/package", PDD_WEB_PACKAGES_URL)
@@ -581,5 +596,38 @@ class ParcelUiPolicyTest {
         assertFalse(hasValidXiaomiWebSession("serviceToken=tok_only"))
         assertTrue(hasValidXiaomiWebSession("userId=123456; serviceToken=tok_valid"))
         assertTrue(hasValidXiaomiWebSession("cUserId=c_999; assistant_serviceToken=tok_valid"))
+    }
+
+    @Test
+    fun computePullVisualOffset_isMonotonicC1ContinuousAndBounded() {
+        val dead = 10f
+        val triggerFinger = 116f
+        val triggerVisual = 56f
+        val maxVisual = 84f
+
+        assertEquals(0f, computePullVisualOffset(0f, dead, triggerFinger, triggerVisual, maxVisual), 0.001f)
+        assertEquals(0f, computePullVisualOffset(dead, dead, triggerFinger, triggerVisual, maxVisual), 0.001f)
+        assertEquals(
+            triggerVisual,
+            computePullVisualOffset(triggerFinger, dead, triggerFinger, triggerVisual, maxVisual),
+            0.001f,
+        )
+
+        // 验证越过死区后单调递增且不超过上限
+        var prev = 0f
+        for (raw in 11..500) {
+            val cur = computePullVisualOffset(raw.toFloat(), dead, triggerFinger, triggerVisual, maxVisual)
+            assertTrue("Offset should increase monotonically at raw=$raw", cur > prev)
+            assertTrue("Offset should stay below maxVisual at raw=$raw", cur < maxVisual)
+            prev = cur
+        }
+
+        // 验证在阈值点左右斜率连续（C1 平滑过渡，无突变折点）
+        val eps = 0.05f
+        val leftSlope = (computePullVisualOffset(triggerFinger, dead, triggerFinger, triggerVisual, maxVisual) -
+            computePullVisualOffset(triggerFinger - eps, dead, triggerFinger, triggerVisual, maxVisual)) / eps
+        val rightSlope = (computePullVisualOffset(triggerFinger + eps, dead, triggerFinger, triggerVisual, maxVisual) -
+            computePullVisualOffset(triggerFinger, dead, triggerFinger, triggerVisual, maxVisual)) / eps
+        assertEquals(leftSlope, rightSlope, 0.01f)
     }
 }

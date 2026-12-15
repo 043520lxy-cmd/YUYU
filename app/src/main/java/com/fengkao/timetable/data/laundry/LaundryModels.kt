@@ -130,6 +130,16 @@ data class LaundryRoom(
     val displayName: String
         get() = listOf(floorName, roomName).filter { it.isNotBlank() }.joinToString(" · ")
             .ifBlank { if (id == 0L) "全部房间" else "洗衣房 #$id" }
+
+    /** 左侧房间导航栏使用的紧凑名称（优先展示楼层或简短房间名）。 */
+    val railLabel: String
+        get() = when {
+            floorName.isNotBlank() && roomName.isNotBlank() && !roomName.contains(floorName) -> "$floorName\n$roomName"
+            roomName.isNotBlank() -> roomName
+            floorName.isNotBlank() -> floorName
+            id == 0L -> "全部"
+            else -> "房间 #$id"
+        }
 }
 
 data class LaundryDevicePage(
@@ -178,6 +188,32 @@ data class LaundryDevice(
 }
 
 @Serializable
+data class LaundryAddOn(
+    val id: String,
+    val name: String,
+    val priceCents: Int,
+    val originalPriceCents: Int = priceCents,
+    val activityId: String = "",
+    val type: Int = 0,
+    val way: Int = 1,
+    val volumeText: String = "",
+    val label: String = "",
+    val enabled: Boolean = true,
+) {
+    fun formatPrice(): String = formatCents(priceCents)
+}
+
+@Serializable
+data class LaundryAddOnGroup(
+    val key: String,
+    val title: String,
+    val type: Int = 0,
+    val way: Int = 1,
+    val desc: String = "",
+    val items: List<LaundryAddOn> = emptyList(),
+)
+
+@Serializable
 data class LaundryMode(
     val id: String,
     val name: String,
@@ -193,14 +229,55 @@ data class LaundryMode(
     val isFold: Boolean = false,
     val isCleanSelf: Boolean = false,
     val description: String = "",
+    val enabled: Boolean = true,
+    val groupName: String = "",
+    val addOnGroups: List<LaundryAddOnGroup> = emptyList(),
 ) {
+    /**
+     * 可变时长干衣模式的全部合法可选分钟列表（按 stepMinutes 整倍数在 [minDryMinutes, maxDryMinutes] 内递增）。
+     */
+    fun validDryMinutes(): List<Int> {
+        if (!isVariableDry) return listOf(durationMinutes.coerceAtLeast(1))
+        val step = stepMinutes.coerceAtLeast(1)
+        val min = minDryMinutes.coerceAtLeast(step)
+        val max = maxDryMinutes.coerceAtLeast(min)
+        val first = if (min % step == 0) min else ((min / step) + 1) * step
+        val list = buildList {
+            var cur = first
+            while (cur <= max) {
+                add(cur)
+                cur += step
+            }
+        }
+        return list.ifEmpty { listOf(min) }
+    }
+
+    /** 将目标分钟数吸附到当前温度模式允许的合法分钟值。 */
+    fun snapDryMinutes(preferred: Int? = null): Int {
+        val valid = validDryMinutes()
+        if (preferred == null) {
+            return valid.firstOrNull { it >= 30 } ?: valid.first()
+        }
+        return valid.minByOrNull { kotlin.math.abs(it - preferred) } ?: valid.first()
+    }
+
     fun priceForDryMinutes(minutes: Int): Int {
         if (!isVariableDry) return priceCents
         val step = stepMinutes.coerceAtLeast(1)
-        return if (unitPriceCents > 0) {
-            ((minutes.coerceIn(minDryMinutes, maxDryMinutes) / step) * unitPriceCents).coerceAtLeast(0)
-        } else if (durationMinutes > 0 && priceCents > 0) {
-            (priceCents * minutes / durationMinutes).coerceAtLeast(0)
+        val min = minDryMinutes.coerceAtLeast(1)
+        val max = maxDryMinutes.coerceAtLeast(min)
+        val clamped = minutes.coerceIn(min, max)
+        val unitPrice = when {
+            unitPriceCents > 0 -> unitPriceCents
+            priceCents > 0 -> priceCents
+            else -> 0
+        }
+        return if (unitPrice > 0) {
+            if (clamped % step == 0) {
+                ((clamped / step) * unitPrice).coerceAtLeast(0)
+            } else {
+                kotlin.math.round(unitPrice.toDouble() * clamped / step).toInt().coerceAtLeast(0)
+            }
         } else {
             priceCents
         }
@@ -222,8 +299,32 @@ data class LaundryDeviceContent(
     val verificationCodeStatus: Int = 0,
     val needButton: Boolean = false,
     val location: String = "",
+    val mustUseDispenser: Int = 0,
+    val cleanSelfAddOnGroups: List<LaundryAddOnGroup> = emptyList(),
 ) {
     val requiresPreOrderVerifyCode: Boolean get() = verificationCodeStatus == 1 || verificationCodeStatus == 3
+
+    fun addOnGroupsFor(mode: LaundryMode?, useCleanSelf: Boolean): List<LaundryAddOnGroup> {
+        if (mode == null) return emptyList()
+        val combined = buildList {
+            addAll(mode.addOnGroups)
+            if (useCleanSelf) {
+                cleanSelfModes.firstOrNull { it.enabled }?.let { addAll(it.addOnGroups) }
+                addAll(cleanSelfAddOnGroups)
+            }
+        }
+        return combined.filter { it.items.isNotEmpty() }.distinctBy { it.key }
+    }
+
+    fun isAddOnGroupRequired(group: LaundryAddOnGroup): Boolean {
+        if (group.way != 1) return false
+        return when (mustUseDispenser) {
+            1 -> group.type == 1 || group.type == 2
+            2 -> group.type == 1
+            3 -> group.type == 2
+            else -> false
+        }
+    }
 }
 
 data class LaundryQrResolveInfo(
@@ -258,10 +359,12 @@ data class LaundryOrder(
     val coinDiscountCents: Int = 0,
     val actualPayCents: Int = 0,
     val pendingAmountCents: Int = 0,
+    val hasExplicitPendingAmount: Boolean = false,
     val paymentMethod: String = "",
     val reminderEnabled: Boolean = true,
     val preReminderSent: Boolean = false,
     val finishReminderSent: Boolean = false,
+    val finishPollStartedAtMillis: Long? = null,
 ) {
     fun remainingSecondsAt(nowMillis: Long): Int? {
         if (status != LaundryOrderStatus.RUNNING) return null
@@ -269,10 +372,13 @@ data class LaundryOrder(
         return ((finishAt - nowMillis) / 1000L).toInt().coerceAtLeast(0)
     }
 
-    fun isRunningAt(nowMillis: Long): Boolean {
+    /** 以服务端状态为准，不因本地倒计时归零提前隐藏进行中订单。 */
+    fun isRunningAt(nowMillis: Long): Boolean = status == LaundryOrderStatus.RUNNING
+
+    fun isCountdownEndedAt(nowMillis: Long): Boolean {
         if (status != LaundryOrderStatus.RUNNING) return false
-        val finishAt = expectedFinishAtMillis ?: return true
-        return finishAt > nowMillis
+        val finishAt = expectedFinishAtMillis ?: return false
+        return finishAt <= nowMillis
     }
 }
 
@@ -282,8 +388,12 @@ data class LaundryPaymentChannel(
     val status: Int,
     val jumpType: Int,
 ) {
-    val isAlipayAppSupported: Boolean get() = channel == 1 && status == 1 && jumpType == 0
-    val isWeChat: Boolean get() = channel == 2
+    val isAlipay: Boolean
+        get() = channel == 1 || channelName.contains("支付宝")
+    val isAlipayAppSupported: Boolean
+        get() = channel == 1 && status == 1 && jumpType == 0
+    val isWeChat: Boolean
+        get() = channel == 2 || channelName.contains("微信")
 }
 
 data class LaundryAlipayPrepared(
@@ -316,14 +426,20 @@ data class LaundryCombinedOrderDetail(
         get() = verificationCodeStatus == 1 || verificationCodeStatus == 2
 
     val payableAmountFen: Int
-        get() = order.pendingAmountCents.takeIf { it > 0 } ?: order.actualPayCents.coerceAtLeast(0)
+        get() = if (order.hasExplicitPendingAmount) {
+            order.pendingAmountCents.coerceAtLeast(0)
+        } else {
+            order.pendingAmountCents.takeIf { it > 0 } ?: order.actualPayCents.coerceAtLeast(0)
+        }
 }
 
 @Serializable
 data class LaundryReminderPrefs(
     val enabled: Boolean = true,
-    val preNotifyMinutes: Int = 3,
+    val notifyBeforeFinish: Boolean = true,
     val notifyOnFinish: Boolean = true,
+    /** 进行中订单开启静音前台倒计时监听，防止锁屏休眠导致洗完不提醒，完成后自动停止。 */
+    val liveMonitorEnabled: Boolean = true,
 )
 
 fun formatCents(cents: Int): String = formatCents(cents.toLong())

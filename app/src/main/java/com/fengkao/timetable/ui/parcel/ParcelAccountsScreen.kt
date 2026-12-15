@@ -592,6 +592,255 @@ fun ParcelAccountsScreen(
     }
 }
 
+/**
+ * 「我的 → 快递账户」二级账号管理页：
+ * 直接展示淘宝/天猫、京东、拼多多、小米智能助理等平台账号，复用快递设置页的完整登录/解绑/同步交互。
+ */
+@Composable
+fun ParcelPlatformAccountsPage(
+    state: ParcelUiState,
+    model: ParcelViewModel,
+) {
+    var activeSheet by remember { mutableStateOf<ParcelSettingsSheet?>(null) }
+    var confirmSyncNow by remember { mutableStateOf(false) }
+    var confirmXiaomiLogout by remember { mutableStateOf(false) }
+    var confirmEcommerceLogout by remember { mutableStateOf<EcommerceSessionPlatform?>(null) }
+
+    val xiaomiAccount = state.xiaomiAccount
+    val xiaomiConnected = xiaomiAccount != null && !xiaomiAccount.sessionExpired
+    val ecommerceOrder = remember {
+        listOf(
+            EcommerceSessionPlatform.TAOBAO,
+            EcommerceSessionPlatform.JD,
+            EcommerceSessionPlatform.PDD,
+        )
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        ExpressSettingsCard {
+            ecommerceOrder.forEach { platform ->
+                val account = state.ecommerceAccounts[platform]
+                val (statusLabel, statusTone) = ecommerceStatusOf(account)
+                ParcelAccountListRow(
+                    title = platform.accountTitle,
+                    subtitle = ecommerceRowSubtitle(platform, account),
+                    brand = platform.parcelBrand,
+                    statusLabel = statusLabel,
+                    statusTone = statusTone,
+                    divider = true,
+                    onClick = { activeSheet = ParcelSettingsSheet.Ecommerce(platform) },
+                )
+            }
+
+            val (xiaomiStatus, xiaomiTone) = xiaomiStatusOf(xiaomiAccount)
+            val xiaomiSubtitle = when {
+                xiaomiConnected && state.xiaomiPhones.isNotEmpty() ->
+                    "${xiaomiAccount.displayName} · 已绑 ${state.xiaomiPhones.size} 个手机号"
+                xiaomiConnected -> xiaomiAccount.displayName
+                xiaomiAccount?.sessionExpired == true -> "登录态已失效，点击重新扫码登录"
+                else -> "按收件手机号聚合全网在途物流"
+            }
+            ParcelAccountListRow(
+                title = "小米智能助理",
+                subtitle = xiaomiSubtitle,
+                badgeIcon = Icons.Rounded.AllInbox,
+                badgeTone = ServiceTone.Blue,
+                statusLabel = xiaomiStatus,
+                statusTone = xiaomiTone,
+                divider = true,
+                onClick = { activeSheet = ParcelSettingsSheet.Xiaomi },
+            )
+
+            val (syncSummary, syncSummaryColor) = formatLastSyncValue(state)
+            SyncNowSettingsRow(
+                isSyncing = state.isSyncing,
+                statusText = syncSummary,
+                statusColor = syncSummaryColor,
+                onClick = { confirmSyncNow = true },
+            )
+        }
+
+        state.snackbarMessage?.let { msg ->
+            SettingsHint(msg)
+        }
+
+        SettingsHint("100% 本地优先：所有快递平台登录态与取件码仅加密保存在本机，点击任意平台可登录、切换或退出。")
+    }
+
+    activeSheet?.let { sheet ->
+        key(sheet) {
+            when (sheet) {
+                ParcelSettingsSheet.Xiaomi -> XiaomiAccountManageSheet(
+                    account = state.xiaomiAccount,
+                    phones = state.xiaomiPhones,
+                    phoneBusy = state.xiaomiPhoneRefreshing,
+                    onOpenLogin = {
+                        activeSheet = null
+                        model.openXiaomiLoginDialog()
+                    },
+                    onOpenBindPhone = {
+                        activeSheet = null
+                        model.openXiaomiPhoneDialog()
+                    },
+                    onRefreshPhones = model::refreshXiaomiPhones,
+                    onUnbindPhone = model::unbindXiaomiPhone,
+                    onRequestLogout = { confirmXiaomiLogout = true },
+                    onDismiss = { activeSheet = null },
+                )
+
+                is ParcelSettingsSheet.Ecommerce -> EcommerceAccountManageSheet(
+                    platform = sheet.platform,
+                    account = state.ecommerceAccounts[sheet.platform],
+                    onToggleEnabled = { enabled -> model.toggleEcommerceSessionEnabled(sheet.platform, enabled) },
+                    onOpenLogin = {
+                        activeSheet = null
+                        model.openEcommerceLoginDialog(sheet.platform)
+                    },
+                    onOpenPddGuide = {
+                        activeSheet = null
+                        model.openPddSubAccountGuide()
+                    },
+                    onRequestLogout = { confirmEcommerceLogout = sheet.platform },
+                    onDismiss = { activeSheet = null },
+                )
+
+                else -> Unit
+            }
+        }
+    }
+
+    if (confirmSyncNow) {
+        AlertDialog(
+            onDismissRequest = { confirmSyncNow = false },
+            title = { Text("立即同步包裹", fontWeight = FontWeight.Bold, color = InkDark) },
+            text = {
+                Text(
+                    text = "是否立即同步所有已连接平台的最新快递与订单状态？",
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    color = InkMid,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmSyncNow = false
+                        model.syncAll()
+                    },
+                ) {
+                    Text("立即同步", color = ParcelPrimaryInk, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmSyncNow = false }) {
+                    Text("取消", color = InkMid)
+                }
+            },
+            containerColor = CardWhite,
+        )
+    }
+
+    if (confirmXiaomiLogout) {
+        AlertDialog(
+            onDismissRequest = { confirmXiaomiLogout = false },
+            title = { Text("退出小米智能助理", fontWeight = FontWeight.Bold, color = InkDark) },
+            text = {
+                Text(
+                    text = "将清除本机加密保存的小米智能助理令牌与关联手机号，并停止后台自动物流轮询（已入库的包裹卡片仍会保留）。",
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    color = InkMid,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmXiaomiLogout = false
+                        activeSheet = null
+                        model.logoutXiaomi()
+                    },
+                ) {
+                    Text("确认退出", color = DangerFg, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmXiaomiLogout = false }) {
+                    Text("取消", color = InkMid)
+                }
+            },
+            containerColor = CardWhite,
+        )
+    }
+
+    confirmEcommerceLogout?.let { platform ->
+        AlertDialog(
+            onDismissRequest = { confirmEcommerceLogout = null },
+            title = { Text("退出${platform.accountTitle}", fontWeight = FontWeight.Bold, color = InkDark) },
+            text = {
+                Text(
+                    text = "将清除「${platform.accountTitle}」的本地加密同步会话（已入库的包裹与订单记录仍会保留，不影响其他平台）。",
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    color = InkMid,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val target = platform
+                        confirmEcommerceLogout = null
+                        activeSheet = null
+                        model.logoutEcommerceSession(target)
+                    },
+                ) {
+                    Text("确认退出", color = DangerFg, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmEcommerceLogout = null }) {
+                    Text("取消", color = InkMid)
+                }
+            },
+            containerColor = CardWhite,
+        )
+    }
+
+    if (state.xiaomiQrDialog.open) {
+        XiaomiLoginDialog(
+            dialogState = state.xiaomiQrDialog,
+            onRefreshQr = model::refreshXiaomiQrCode,
+            onCompleteWebCookies = model::completeXiaomiWebLogin,
+            onDismiss = model::closeXiaomiLoginDialog,
+        )
+    }
+
+    if (state.showXiaomiPhoneDialog) {
+        XiaomiBindPhoneDialog(
+            busy = state.xiaomiPhoneBusy,
+            onSendSms = model::sendXiaomiBindSms,
+            onConfirmBind = model::bindXiaomiPhone,
+            onDismiss = model::closeXiaomiPhoneDialog,
+        )
+    }
+
+    state.activeEcommerceLoginPlatform?.let { ecomPlatform ->
+        EcommerceSessionLoginDialog(
+            platform = ecomPlatform,
+            onCompleteCookies = model::completeEcommerceSessionLogin,
+            onDismiss = model::closeEcommerceLoginDialog,
+        )
+    }
+
+    if (state.showPddSubAccountGuide) {
+        PddSubAccountGuideDialog(
+            onOpenPddSubLogin = {
+                model.openEcommerceLoginDialog(EcommerceSessionPlatform.PDD)
+            },
+            onDismiss = model::closePddSubAccountGuide,
+        )
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 快递设置页统一卡片与列表行组件
 // -----------------------------------------------------------------------------
@@ -1571,12 +1820,8 @@ private fun IdentitySettingsManageSheet(
             IdentityPlatform.entries.forEachIndexed { idx, platform ->
                 val desc = when (platform) {
                     IdentityPlatform.CAINIAO -> "优先直达菜鸟 App，未安装时回退官方网页码"
-                    IdentityPlatform.TAOBAO -> "独立站点 Cookie 承载官方身份码"
-                    IdentityPlatform.PDD -> if (prefs.pddUseEmbeddedWeb) {
-                        "当前：内嵌网页模式（建议使用副号防互踢）"
-                    } else {
-                        "当前：一键跳转官方 App 模式（零互踢风险）"
-                    }
+                    IdentityPlatform.TAOBAO -> "淘宝独立身份码网页（与菜鸟身份码独立）"
+                    IdentityPlatform.PDD -> "多多驿站官方内嵌网页身份码"
                     IdentityPlatform.JD -> "京东快递服务站官方网页身份码"
                 }
                 Row(

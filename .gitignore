@@ -8,6 +8,7 @@ local.properties
 keystore.properties
 *.jks
 water.properties
+yuyu.properties
 reference/
 .workbuddy/
 *.apk

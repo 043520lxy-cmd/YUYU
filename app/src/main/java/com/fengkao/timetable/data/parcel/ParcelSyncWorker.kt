@@ -129,7 +129,8 @@ class ParcelSyncWorker(
             ParcelNotifier.notifyAlerts(app, alerts)
         }
 
-        // 本轮完成后排程下一个自定义刷新时间点
+        // 本轮完成后刷新桌面快递小组件并排程下一个自定义刷新时间点
+        runCatching { com.fengkao.timetable.widget.ParcelWidgetUpdater.updateAll(app) }
         ParcelSyncScheduler.reconcile(app, repository)
         return Result.success()
     }
@@ -191,7 +192,6 @@ object ParcelSyncScheduler {
         val delayMillis = Duration.between(now, nextTrigger).toMillis().coerceAtLeast(MIN_LEAD_SECONDS * 1000L)
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
-            .setRequiresBatteryNotLow(true)
             .build()
 
         val request = OneTimeWorkRequestBuilder<ParcelSyncWorker>()

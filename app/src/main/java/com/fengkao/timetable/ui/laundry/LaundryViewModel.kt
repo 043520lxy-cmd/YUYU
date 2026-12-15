@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.alipay.sdk.app.PayTask
 import com.fengkao.timetable.TimetableApp
+import com.fengkao.timetable.data.laundry.LaundryAddOn
 import com.fengkao.timetable.data.laundry.LaundryAuthState
 import com.fengkao.timetable.data.laundry.LaundryBuilding
 import com.fengkao.timetable.data.laundry.LaundryCategorySnapshot
@@ -27,11 +28,13 @@ import com.fengkao.timetable.data.laundry.XiaolianOrderCreateRequest
 import com.fengkao.timetable.widget.ServiceOperationGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -49,6 +52,7 @@ data class LaundryCategoryUiState(
     val page: Int = 1,
     val hasMore: Boolean = false,
     val loading: Boolean = false,
+    val refreshing: Boolean = false,
 )
 
 data class LaundryVerifyCodePrompt(
@@ -75,6 +79,9 @@ data class LaundryUiState(
     val postPayVerifiedOrderId: String? = null,
     val nowMillis: Long = System.currentTimeMillis(),
     val busy: Boolean = false,
+    val ordersRefreshing: Boolean = false,
+    val orderDetailRefreshing: Boolean = false,
+    val accountRefreshing: Boolean = false,
     val message: String? = null,
     val isError: Boolean = false,
 ) {
@@ -94,6 +101,7 @@ class LaundryViewModel(application: Application) : AndroidViewModel(application)
 
     private val _state = MutableStateFlow(LaundryUiState())
     val state = _state.asStateFlow()
+    private var categoryLoadJob: Job? = null
 
     init {
         observeStore()
@@ -112,7 +120,7 @@ class LaundryViewModel(application: Application) : AndroidViewModel(application)
                 repository.reminderPrefsFlow,
             ) { auth, devices, orders, prefs ->
                 StoreSnap(auth, devices, orders, prefs)
-            }.collectLatest { snap ->
+            }.flowOn(Dispatchers.IO).collectLatest { snap ->
                 _state.update { prev ->
                     prev.copy(
                         authState = snap.auth,
@@ -128,14 +136,41 @@ class LaundryViewModel(application: Application) : AndroidViewModel(application)
 
     private fun startTicker() {
         viewModelScope.launch {
+            var lastOvertimePollAt = 0L
             while (isActive) {
                 delay(1_000L)
+                val now = System.currentTimeMillis()
                 val current = _state.value
                 val hasRunning = current.orders.any { it.status == LaundryOrderStatus.RUNNING } ||
                     current.devices.any { it.status == LaundryDeviceStatus.RUNNING } ||
+                    current.categoryState.devices.any { it.status == LaundryDeviceStatus.RUNNING } ||
                     current.activeOrderDetail?.order?.status == LaundryOrderStatus.RUNNING
                 if (!hasRunning) continue
-                _state.update { it.copy(nowMillis = System.currentTimeMillis()) }
+                _state.update { it.copy(nowMillis = now) }
+
+                val overtimeActiveOrderId = current.activeOrderDetail?.order
+                    ?.takeIf { it.isCountdownEndedAt(now) }
+                    ?.orderId
+                val hasOvertimeOrder = current.loggedIn && (
+                    overtimeActiveOrderId != null ||
+                        current.orders.any { it.isCountdownEndedAt(now) }
+                    )
+                if (hasOvertimeOrder && now - lastOvertimePollAt >= 30_000L) {
+                    lastOvertimePollAt = now
+                    viewModelScope.launch(Dispatchers.IO) {
+                        if (overtimeActiveOrderId != null) {
+                            runCatching {
+                                val detail = repository.loadCombinedOrderDetail(overtimeActiveOrderId)
+                                _state.update { s ->
+                                    if (s.activeOrderDetail?.order?.orderId == overtimeActiveOrderId) {
+                                        s.copy(activeOrderDetail = detail)
+                                    } else s
+                                }
+                            }
+                        }
+                        runCatching { repository.refreshOrders(page = 1) }
+                    }
+                }
             }
         }
     }
@@ -179,6 +214,25 @@ class LaundryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun refreshAccount() {
+        if (!_state.value.loggedIn || _state.value.accountRefreshing) return
+        _state.update { it.copy(accountRefreshing = true) }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    repository.refreshAccount()
+                    runCatching { repository.refreshOrders(page = 1) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleError(e)
+            } finally {
+                _state.update { it.copy(accountRefreshing = false) }
+            }
+        }
+    }
+
     fun logout() {
         runAction {
             withContext(Dispatchers.IO) { repository.logout() }
@@ -200,19 +254,41 @@ class LaundryViewModel(application: Application) : AndroidViewModel(application)
         type: LaundryDeviceType,
         overrideBuildingId: Long? = null,
         roomId: Long = 0L,
+        fromPullRefresh: Boolean = false,
     ) {
+        categoryLoadJob?.cancel()
         if (!_state.value.loggedIn) {
             _state.update { it.copy(categoryState = LaundryCategoryUiState(type = type)) }
             return
         }
-        _state.update { it.copy(categoryState = it.categoryState.copy(type = type, loading = true)) }
-        viewModelScope.launch {
+        _state.update { prev ->
+            val current = prev.categoryState
+            val switchingType = current.type != type
+            val nextCategory = if (switchingType) {
+                // 切换设备品类（洗衣/干衣/洗鞋）时立即清空旧品类的楼栋、房间与设备列表，避免闪现旧列表
+                LaundryCategoryUiState(type = type, loading = true, refreshing = false)
+            } else {
+                val switchingBuilding = overrideBuildingId != null && overrideBuildingId != current.activeBuilding?.id
+                current.copy(
+                    type = type,
+                    activeBuilding = if (switchingBuilding) {
+                        current.buildings.firstOrNull { it.id == overrideBuildingId } ?: current.activeBuilding
+                    } else current.activeBuilding,
+                    selectedRoomId = if (switchingBuilding) 0L else roomId,
+                    loading = true,
+                    refreshing = fromPullRefresh && !switchingBuilding,
+                )
+            }
+            prev.copy(categoryState = nextCategory)
+        }
+        categoryLoadJob = viewModelScope.launch {
             try {
                 val snap: LaundryCategorySnapshot = withContext(Dispatchers.IO) {
                     repository.loadCategorySnapshot(type, overrideBuildingId, roomId)
                 }
-                _state.update {
-                    it.copy(
+                _state.update { prev ->
+                    if (prev.categoryState.type != type) return@update prev
+                    prev.copy(
                         categoryState = LaundryCategoryUiState(
                             type = snap.type,
                             buildings = snap.buildings,
@@ -225,6 +301,7 @@ class LaundryViewModel(application: Application) : AndroidViewModel(application)
                             page = snap.page,
                             hasMore = snap.hasMore,
                             loading = false,
+                            refreshing = false,
                         ),
                     )
                 }
@@ -232,7 +309,10 @@ class LaundryViewModel(application: Application) : AndroidViewModel(application)
                 throw e
             } catch (e: Exception) {
                 handleError(e)
-                _state.update { it.copy(categoryState = it.categoryState.copy(loading = false)) }
+                _state.update { prev ->
+                    if (prev.categoryState.type != type) prev
+                    else prev.copy(categoryState = prev.categoryState.copy(loading = false, refreshing = false))
+                }
             }
         }
     }
@@ -369,6 +449,7 @@ class LaundryViewModel(application: Application) : AndroidViewModel(application)
         mode: LaundryMode,
         cleanSelfMode: LaundryMode? = null,
         dryMinutes: Int? = null,
+        addOns: List<LaundryAddOn> = emptyList(),
         onCreated: (String) -> Unit,
     ) {
         if (content.requiresPreOrderVerifyCode && _state.value.preOrderVerifiedDeviceId != content.deviceId) {
@@ -385,6 +466,7 @@ class LaundryViewModel(application: Application) : AndroidViewModel(application)
                         reservation = content.reservation,
                         cleanSelfMode = cleanSelfMode,
                         dryMinutes = dryMinutes,
+                        addOns = addOns,
                     ),
                 )
             }
@@ -406,22 +488,34 @@ class LaundryViewModel(application: Application) : AndroidViewModel(application)
 
     // ---------------- 订单列表、详情、支付与启动 ----------------
 
-    fun refreshOrders(append: Boolean = false) {
+    fun refreshOrders(append: Boolean = false, fromPullRefresh: Boolean = false) {
         if (!_state.value.loggedIn) return
         val nextPage = if (append) _state.value.orderPage + 1 else 1
+        if (fromPullRefresh) {
+            _state.update { it.copy(ordersRefreshing = true) }
+        }
         runAction {
-            val list = withContext(Dispatchers.IO) { repository.refreshOrders(page = nextPage, append = append) }
-            _state.update {
-                it.copy(
-                    orderPage = nextPage,
-                    hasMoreOrders = list.size >= com.fengkao.timetable.data.laundry.LaundryRepository.ORDER_PAGE_SIZE,
-                )
+            try {
+                val list = withContext(Dispatchers.IO) { repository.refreshOrders(page = nextPage, append = append) }
+                _state.update {
+                    it.copy(
+                        orderPage = nextPage,
+                        hasMoreOrders = list.size >= com.fengkao.timetable.data.laundry.LaundryRepository.ORDER_PAGE_SIZE,
+                    )
+                }
+            } finally {
+                if (fromPullRefresh) _state.update { it.copy(ordersRefreshing = false) }
             }
         }
     }
 
-    fun loadOrderDetail(orderId: String) {
-        _state.update { it.copy(activeOrderLoading = true) }
+    fun loadOrderDetail(orderId: String, fromPullRefresh: Boolean = false) {
+        _state.update {
+            it.copy(
+                activeOrderLoading = !fromPullRefresh,
+                orderDetailRefreshing = fromPullRefresh,
+            )
+        }
         viewModelScope.launch {
             try {
                 val detail = withContext(Dispatchers.IO) { repository.loadCombinedOrderDetail(orderId) }
@@ -434,12 +528,13 @@ class LaundryViewModel(application: Application) : AndroidViewModel(application)
                         activeOrderDetail = detail,
                         activePaymentChannels = channels,
                         activeOrderLoading = false,
+                        orderDetailRefreshing = false,
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _state.update { it.copy(activeOrderLoading = false) }
+                _state.update { it.copy(activeOrderLoading = false, orderDetailRefreshing = false) }
                 handleError(e)
             }
         }
@@ -463,7 +558,13 @@ class LaundryViewModel(application: Application) : AndroidViewModel(application)
 
     fun payWithAlipay(activity: Activity, orderId: String, amountFen: Int) {
         runAction {
-            val prepared = withContext(Dispatchers.IO) { repository.prepareAlipay(orderId, amountFen) }
+            val prepared = withContext(Dispatchers.IO) {
+                repository.prepareAlipay(
+                    orderId = orderId,
+                    amountFen = amountFen,
+                    knownChannels = _state.value.activePaymentChannels,
+                )
+            }
             val sdkResult = withContext(Dispatchers.IO) {
                 PayTask(activity).payV2(prepared.reqArgs, true)
             }
@@ -488,9 +589,13 @@ class LaundryViewModel(application: Application) : AndroidViewModel(application)
 
             when {
                 detail.platformStatus == LaundryOrderStatus.PAID || detail.platformStatus == LaundryOrderStatus.RUNNING ->
-                    showMessage("支付已确认，请点击「确认启动设备」")
+                    showMessage("支付宝付款已确认，请点击「确认启动设备」")
+                resultStatus == "9000" || resultStatus == "8000" ->
+                    showMessage("支付宝已返回成功，正在等待平台确认，请下拉刷新查单")
                 resultStatus == "6001" ->
                     showMessage("已取消支付宝支付")
+                resultStatus == "6002" ->
+                    showMessage("支付宝网络连接异常，请先刷新查单确认是否扣款", isError = true)
                 else ->
                     showMessage(memo.ifBlank { "支付结果已同步，请刷新查单确认" })
             }

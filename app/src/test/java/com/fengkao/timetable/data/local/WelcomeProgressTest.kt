@@ -17,11 +17,12 @@ class WelcomeProgressTest {
     }
 
     @Test fun completedGuideStaysCompletedAfterLogout() {
-        assertTrue(WelcomeProgress.resolve(true, true, 4, false).completed)
+        assertTrue(WelcomeProgress.resolve(true, true, WelcomeProgress.LAST_STEP, false).completed)
     }
 
     @Test fun restoredStepIsClampedToValidPages() {
         assertEquals(0, WelcomeProgress.resolve(true, false, -8, false).step)
+        assertEquals(5, WelcomeProgress.LAST_STEP)
         assertEquals(WelcomeProgress.LAST_STEP, WelcomeProgress.resolve(true, false, 90, false).step)
     }
 }

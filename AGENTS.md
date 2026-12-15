@@ -13,7 +13,8 @@
 - Standard UI icons: `Icons.Outlined.*`.
 - Service entry icons: `Icons.Rounded.*` ONLY.
 - **Third-Party App Brand Logos (Scoped Exception)**:
-  - ONLY inside `ui/parcel/` for real third-party native apps (Taobao, Tmall, JD, Pinduoduo, Cainiao, etc.), use official brand assets (`res/drawable/ic_parcel_brand_*`) via `ParcelBrandIcon`, rendered in original colors without tint and clipped with `kyant.shapes` continuous rounded corners.
+  - Inside `ui/parcel/` for real third-party native apps (Taobao, Tmall, JD, Pinduoduo, Cainiao, etc.), use official brand assets (`res/drawable/ic_parcel_brand_*`) via `ParcelBrandIcon`, rendered in original colors without tint and clipped with `kyant.shapes` continuous rounded corners.
+  - Inside `ui/welcome/` for the onboarding showcase gallery ONLY, official third-party campus/e-commerce app icons (`ic_welcome_app_*` and `ic_parcel_brand_*`) may also be rendered in original colors without tint and clipped with `kyant.shapes` continuous rounded corners.
   - All other icons in `ui/parcel/` (stations, lockers, Xiaomi Express, Kuaidi100, settings rows) and all other modules MUST continue using Material Icons (`Icons.Outlined.*` / `Icons.Rounded.*`).
 - All quick-grid items MUST use `ServiceIconTile(icon, tone, label, onClick)`:
   - `56.dp` continuous rounded square (`kyant.shapes`, radius `16.dp`), `tone.container` fill, NO border/shadow/gradient.

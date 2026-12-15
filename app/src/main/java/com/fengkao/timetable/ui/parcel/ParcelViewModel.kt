@@ -34,12 +34,14 @@ import com.fengkao.timetable.data.parcel.XiaomiQrPollState
 import com.fengkao.timetable.data.parcel.parseCookieHeaderEntries
 import com.fengkao.timetable.data.parcel.parseCookieHeaderMap
 import com.fengkao.timetable.ui.water.ServiceTone
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -269,13 +271,16 @@ val IdentityPlatform.isolatedDomains: List<String>
         IdentityPlatform.TAOBAO -> listOf(
             "taobao.com",
             "m.taobao.com",
+            "h5.m.taobao.com",
             "main.m.taobao.com",
             "market.m.taobao.com",
+            "pages-fast.m.taobao.com",
             "login.m.taobao.com",
             "login.taobao.com",
             "passport.taobao.com",
             "havanalogin.taobao.com",
             "h5api.m.taobao.com",
+            "acs.m.taobao.com",
             "tmall.com",
             "login.tmall.com",
             "cainiao.com",
@@ -609,6 +614,8 @@ internal object IdentityWebCookieSync {
                 liveSubdomainRaws = listOfNotNull(
                     cm.getCookie("https://main.m.taobao.com"),
                     cm.getCookie("https://m.taobao.com"),
+                    cm.getCookie("https://h5.m.taobao.com"),
+                    cm.getCookie("https://pages-fast.m.taobao.com"),
                     cm.getCookie("https://h5api.m.taobao.com"),
                 ),
                 liveCainiaoRaw = cm.getCookie("https://cainiao.com"),
@@ -733,14 +740,21 @@ data class ParcelUiState(
     }
 }
 
-private data class StoreSnapshot(
-    val parcels: List<ParcelRecord>,
+private data class DerivedStoreState(
+    val allParcels: List<ParcelRecord>,
+    val pendingParcels: List<ParcelRecord>,
+    val pendingGroups: List<StationParcelGroup>,
+    val inTransitParcels: List<ParcelRecord>,
+    val pickedUpParcels: List<ParcelRecord>,
+    val pickedUpGroups: List<StationParcelGroup>,
     val backgroundSyncEnabled: Boolean,
     val autoRefreshTimes: List<ParcelRefreshTime>,
     val syncLogs: List<ParcelSyncLog>,
     val manualPickupMarkCount: Int,
-    val aliases: Map<String, String>,
-    val accounts: List<ParcelAccount>,
+    val stationAliases: Map<String, String>,
+    val xiaomiAccount: ParcelAccount?,
+    val xiaomiPhones: List<String>,
+    val ecommerceAccounts: Map<EcommerceSessionPlatform, ParcelAccount?>,
     val identityPrefs: IdentityCodePrefs,
 )
 
@@ -787,7 +801,7 @@ class ParcelViewModel(application: Application) : AndroidViewModel(application) 
 
     private val transient = MutableStateFlow(ParcelTransientState())
 
-    private val storeSnapshotFlow = combine(
+    private val derivedStoreFlow = combine(
         combine(
             repository.parcelsFlow,
             store.backgroundSyncEnabledFlow,
@@ -806,26 +820,22 @@ class ParcelViewModel(application: Application) : AndroidViewModel(application) 
         },
     ) { firstGroup, secondGroup ->
         @Suppress("UNCHECKED_CAST")
-        StoreSnapshot(
-            parcels = firstGroup[0] as List<ParcelRecord>,
-            backgroundSyncEnabled = firstGroup[1] as Boolean,
-            autoRefreshTimes = firstGroup[2] as List<ParcelRefreshTime>,
-            syncLogs = firstGroup[3] as List<ParcelSyncLog>,
-            manualPickupMarkCount = secondGroup[3] as Int,
-            aliases = secondGroup[0] as Map<String, String>,
-            accounts = secondGroup[1] as List<ParcelAccount>,
-            identityPrefs = secondGroup[2] as IdentityCodePrefs,
-        )
-    }
+        val parcels = firstGroup[0] as List<ParcelRecord>
+        val backgroundSyncEnabled = firstGroup[1] as Boolean
+        @Suppress("UNCHECKED_CAST")
+        val autoRefreshTimes = firstGroup[2] as List<ParcelRefreshTime>
+        @Suppress("UNCHECKED_CAST")
+        val syncLogs = firstGroup[3] as List<ParcelSyncLog>
+        @Suppress("UNCHECKED_CAST")
+        val aliases = secondGroup[0] as Map<String, String>
+        @Suppress("UNCHECKED_CAST")
+        val accounts = secondGroup[1] as List<ParcelAccount>
+        val identityPrefs = secondGroup[2] as IdentityCodePrefs
+        val manualPickupMarkCount = secondGroup[3] as Int
 
-    val state: StateFlow<ParcelUiState> = combine(
-        storeSnapshotFlow,
-        repository.isSyncingFlow,
-        transient,
-    ) { snap, syncing, ui ->
-        val pending = snap.parcels.filter { it.status == ParcelStatus.PENDING_PICKUP }
-        val inTransit = snap.parcels.filter { it.status == ParcelStatus.IN_TRANSIT }
-        val pickedUp = snap.parcels.filter { it.status == ParcelStatus.PICKED_UP }
+        val pending = parcels.filter { it.status == ParcelStatus.PENDING_PICKUP }
+        val inTransit = parcels.filter { it.status == ParcelStatus.IN_TRANSIT }
+        val pickedUp = parcels.filter { it.status == ParcelStatus.PICKED_UP }
 
         val groups = pending
             .groupBy { it.station?.takeIf(String::isNotBlank) ?: "待确认驿站" }
@@ -850,30 +860,54 @@ class ParcelViewModel(application: Application) : AndroidViewModel(application) 
             }
             .sortedByDescending { group -> group.parcels.maxOfOrNull { it.updatedAt } ?: 0L }
 
-        val xmAccount = snap.accounts.firstOrNull { it.source == ParcelSource.XIAOMI }
+        val xmAccount = accounts.firstOrNull { it.source == ParcelSource.XIAOMI }
         val xmPhones = xmAccount?.let(store::decryptAccountPhones).orEmpty()
         val ecomMap = EcommerceSessionPlatform.entries.associateWith { platform ->
-            snap.accounts.firstOrNull { it.id == platform.accountId }
+            accounts.firstOrNull { it.id == platform.accountId }
         }
 
-        ParcelUiState(
-            allParcels = snap.parcels,
+        DerivedStoreState(
+            allParcels = parcels,
             pendingParcels = pending,
             pendingGroups = groups,
             inTransitParcels = inTransit,
             pickedUpParcels = pickedUp,
             pickedUpGroups = pickedUpGroups,
-            selectedTab = ui.selectedTab,
-            isSyncing = syncing,
-            backgroundSyncEnabled = snap.backgroundSyncEnabled,
-            autoRefreshTimes = snap.autoRefreshTimes,
-            syncLogs = snap.syncLogs,
-            manualPickupMarkCount = snap.manualPickupMarkCount,
-            stationAliases = snap.aliases,
+            backgroundSyncEnabled = backgroundSyncEnabled,
+            autoRefreshTimes = autoRefreshTimes,
+            syncLogs = syncLogs,
+            manualPickupMarkCount = manualPickupMarkCount,
+            stationAliases = aliases,
             xiaomiAccount = xmAccount,
             xiaomiPhones = xmPhones,
             ecommerceAccounts = ecomMap,
-            identityPrefs = snap.identityPrefs,
+            identityPrefs = identityPrefs,
+        )
+    }.flowOn(Dispatchers.Default)
+
+    val state: StateFlow<ParcelUiState> = combine(
+        derivedStoreFlow,
+        repository.isSyncingFlow,
+        transient,
+    ) { derived, syncing, ui ->
+        ParcelUiState(
+            allParcels = derived.allParcels,
+            pendingParcels = derived.pendingParcels,
+            pendingGroups = derived.pendingGroups,
+            inTransitParcels = derived.inTransitParcels,
+            pickedUpParcels = derived.pickedUpParcels,
+            pickedUpGroups = derived.pickedUpGroups,
+            selectedTab = ui.selectedTab,
+            isSyncing = syncing,
+            backgroundSyncEnabled = derived.backgroundSyncEnabled,
+            autoRefreshTimes = derived.autoRefreshTimes,
+            syncLogs = derived.syncLogs,
+            manualPickupMarkCount = derived.manualPickupMarkCount,
+            stationAliases = derived.stationAliases,
+            xiaomiAccount = derived.xiaomiAccount,
+            xiaomiPhones = derived.xiaomiPhones,
+            ecommerceAccounts = derived.ecommerceAccounts,
+            identityPrefs = derived.identityPrefs,
             activeIdentityPlatform = ui.activeIdentityPlatform,
             snackbarEvent = ui.snackbarEvent,
             webSessionClearedVersion = ui.webSessionClearedVersion,
@@ -945,22 +979,6 @@ class ParcelViewModel(application: Application) : AndroidViewModel(application) 
                     hidden += platform.id
                 }
                 current.copy(hiddenIds = hidden)
-            }
-        }
-    }
-
-    fun confirmPddWebModeWithRiskAck() {
-        viewModelScope.launch {
-            store.updateIdentityPrefs {
-                it.copy(pddWebRiskAcknowledged = true, pddUseEmbeddedWeb = true)
-            }
-        }
-    }
-
-    fun setPddEmbeddedWebMode(useEmbeddedWeb: Boolean) {
-        viewModelScope.launch {
-            store.updateIdentityPrefs {
-                it.copy(pddUseEmbeddedWeb = useEmbeddedWeb)
             }
         }
     }

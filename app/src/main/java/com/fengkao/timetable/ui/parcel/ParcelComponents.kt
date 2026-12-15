@@ -4,11 +4,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.view.WindowManager
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -55,8 +56,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -114,6 +117,7 @@ import com.fengkao.timetable.ui.water.ServiceTone
 import com.kyant.shapes.Capsule
 import com.kyant.shapes.RoundedCornerStyle
 import com.kyant.shapes.RoundedRectangle
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -142,101 +146,156 @@ internal val ParcelDisabledButtonBg: Color
 internal val ParcelSubtleBorder: Color
     get() = if (IsDark) Color(0x1FFFFFFF) else Color(0xFFF0F1F5)
 
+private class PullGestureTracker {
+    var rawPullPx: Float = 0f
+    var hadListScrollInGesture: Boolean = false
+    var consumeNextFling: Boolean = false
+    var pullLocked: Boolean = false
+    var animTargetPx: Float? = null
+    var settleJob: Job? = null
+}
+
 /**
- * 防误触下拉刷新容器：
- * 1. 仅响应手指主动拖拽（忽略惯性 Fling 回弹）；
- * 2. 若本次滑动是从列表中部滑回顶部，绝不顺带触发下拉刷新，需在顶部重新下拉；
- * 3. 垂直方向优先校验 + 28dp 触发死区，过滤点击微抖与斜向滑动；
- * 4. 约 140dp 的明确下拉距离才达到刷新阈值，配合触觉反馈与「继续下拉刷新 → 松手立即刷新」文案提示。
+ * C1 连续阻尼曲线：
+ * - 越过轻量死区后立即平滑跟手（初始阻尼比 ≈ 0.66，绝不快于手指）；
+ * - 到达触发阈值（progress = 1）时斜率平滑过渡至渐近阻尼上限，消除突变卡顿感。
+ */
+internal fun computePullVisualOffset(
+    rawPullPx: Float,
+    deadZonePx: Float,
+    triggerFingerTravelPx: Float,
+    triggerVisualPx: Float,
+    maxVisualPx: Float,
+): Float {
+    val effective = (rawPullPx - deadZonePx).coerceAtLeast(0f)
+    if (effective <= 0f) return 0f
+    val activeSpan = (triggerFingerTravelPx - deadZonePx).coerceAtLeast(1f)
+    val progress = effective / activeSpan
+    return if (progress <= 1f) {
+        triggerVisualPx * (1.25f * progress - 0.25f * progress * progress)
+    } else {
+        val extra = progress - 1f
+        val extraCap = (maxVisualPx - triggerVisualPx).coerceAtLeast(1f)
+        val slopeCoeff = (0.75f * triggerVisualPx) / extraCap
+        triggerVisualPx + extraCap * (1f - 1f / (1f + slopeCoeff * extra))
+    }
+}
+
+/**
+ * 防误触高性能下拉刷新容器：
+ * 1. 拖拽期间同步更新单一浮点位移状态，零逐帧协程分配与互斥锁等待；
+ * 2. 所有位移/透明度读取均推迟至 graphicsLayer 绘制阶段，拖拽与回弹期间对内容区（LazyColumn）零重组、零重测布局；
+ * 3. 若本次滑动是从列表中部滑回顶部，绝不顺带触发下拉刷新，需在顶部重新下拉；
+ * 4. 仅在起手进入下拉前做垂直方向优先校验，进入下拉后锁定通道，避免单手拇指弧形下滑中途丢帧卡顿。
  */
 @Composable
 fun ParcelPullToRefreshBox(
     isRefreshing: Boolean,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
+    refreshingText: String = "正在同步包裹…",
     content: @Composable () -> Unit,
 ) {
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
 
-    val deadZonePx = remember(density) { with(density) { 28.dp.toPx() } }
-    val triggerFingerTravelPx = remember(density) { with(density) { 142.dp.toPx() } }
+    val deadZonePx = 0f
+    val triggerFingerTravelPx = remember(density) { with(density) { 104.dp.toPx() } }
     val triggerVisualPx = remember(density) { with(density) { 56.dp.toPx() } }
-    val maxVisualPx = remember(density) { with(density) { 80.dp.toPx() } }
-    val refreshingVisualPx = remember(density) { with(density) { 46.dp.toPx() } }
+    val maxVisualPx = remember(density) { with(density) { 84.dp.toPx() } }
+    val refreshingVisualPx = remember(density) { with(density) { 48.dp.toPx() } }
 
-    val visualOffset = remember { Animatable(0f) }
-    var rawPullPx by remember { mutableFloatStateOf(0f) }
-    var hadListScrollInGesture by remember { mutableStateOf(false) }
+    // 仅在 graphicsLayer / derivedStateOf 中读取，避免拖动每帧重组整个容器与 LazyColumn
+    val offsetPxState = remember { mutableFloatStateOf(if (isRefreshing) refreshingVisualPx else 0f) }
+    val tracker = remember { PullGestureTracker() }
     var crossedThreshold by remember { mutableStateOf(false) }
-    var consumeNextFling by remember { mutableStateOf(false) }
+    var pendingRefresh by remember { mutableStateOf(false) }
     var triggerSeq by remember { mutableIntStateOf(0) }
 
+    val showRefreshing = isRefreshing || pendingRefresh
     val latestIsRefreshing by rememberUpdatedState(isRefreshing)
+    val latestShowRefreshing by rememberUpdatedState(showRefreshing)
     val latestOnRefresh by rememberUpdatedState(onRefresh)
 
-    fun computeVisualOffset(raw: Float): Float {
-        val effective = (raw - deadZonePx).coerceAtLeast(0f)
-        if (effective <= 0f) return 0f
-        val activeSpan = (triggerFingerTravelPx - deadZonePx).coerceAtLeast(1f)
-        val progress = effective / activeSpan
-        return if (progress <= 1f) {
-            progress * triggerVisualPx
-        } else {
-            val extra = progress - 1f
-            val dampedExtra = (1f - 1f / (1f + extra * 0.6f)) * (maxVisualPx - triggerVisualPx)
-            triggerVisualPx + dampedExtra
+    fun animateOffsetTo(targetPx: Float) {
+        if (tracker.animTargetPx == targetPx && tracker.settleJob?.isActive == true) return
+        if (kotlin.math.abs(offsetPxState.floatValue - targetPx) <= 0.5f) {
+            tracker.settleJob?.cancel()
+            tracker.settleJob = null
+            tracker.animTargetPx = null
+            offsetPxState.floatValue = targetPx
+            return
+        }
+        tracker.settleJob?.cancel()
+        tracker.animTargetPx = targetPx
+        val startValue = offsetPxState.floatValue
+        tracker.settleJob = scope.launch {
+            try {
+                animate(
+                    initialValue = startValue,
+                    targetValue = targetPx,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMedium,
+                    ),
+                ) { value, _ ->
+                    offsetPxState.floatValue = value
+                }
+                offsetPxState.floatValue = targetPx
+            } finally {
+                if (tracker.animTargetPx == targetPx) {
+                    tracker.animTargetPx = null
+                }
+            }
         }
     }
 
     fun settlePullOnRelease(fromPointerUp: Boolean): Boolean {
-        val hadVisiblePull = visualOffset.value > 0.5f
-        val shouldTrigger = !latestIsRefreshing && !hadListScrollInGesture && crossedThreshold
-        val hadAnyPull = rawPullPx > 0f || hadVisiblePull
-        rawPullPx = 0f
+        val currentOffset = offsetPxState.floatValue
+        val hadVisiblePull = currentOffset > 0.5f
+        val shouldTrigger = !latestShowRefreshing && !tracker.hadListScrollInGesture && crossedThreshold
+        val hadAnyPull = tracker.rawPullPx > 0f || hadVisiblePull
+        tracker.rawPullPx = 0f
+        tracker.pullLocked = false
         crossedThreshold = false
-        hadListScrollInGesture = false
+        tracker.hadListScrollInGesture = false
 
         if (!hadAnyPull) return false
         if (fromPointerUp && hadVisiblePull) {
-            consumeNextFling = true
+            tracker.consumeNextFling = true
         }
         if (shouldTrigger) {
+            // 同步切入刷新占位态，松手第 0 帧直接进入转圈，消除等待 IO 置位期间闪回「继续下拉刷新」的顿挫
+            pendingRefresh = true
             triggerSeq++
+            animateOffsetTo(refreshingVisualPx)
             latestOnRefresh()
-            scope.launch {
-                visualOffset.animateTo(
-                    targetValue = refreshingVisualPx,
-                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                )
-            }
         } else if (hadVisiblePull) {
-            scope.launch {
-                visualOffset.animateTo(
-                    targetValue = if (latestIsRefreshing) refreshingVisualPx else 0f,
-                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                )
-            }
+            animateOffsetTo(if (latestShowRefreshing) refreshingVisualPx else 0f)
         }
         return hadVisiblePull
     }
 
     LaunchedEffect(isRefreshing, triggerSeq) {
         if (isRefreshing) {
-            visualOffset.animateTo(
-                targetValue = refreshingVisualPx,
-                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-            )
+            pendingRefresh = false
+            animateOffsetTo(refreshingVisualPx)
+        } else if (pendingRefresh) {
+            // 等待 onRefresh 异步启动同步；若无配置账号未能进入 isRefreshing，则短暂展示后平滑收起
+            delay(420L)
+            if (!latestIsRefreshing) {
+                pendingRefresh = false
+                if (tracker.rawPullPx == 0f && offsetPxState.floatValue > 0.5f) {
+                    animateOffsetTo(0f)
+                }
+            }
         } else {
             if (triggerSeq > 0) {
-                delay(180L)
+                delay(120L)
             }
-            if (!latestIsRefreshing && rawPullPx == 0f && visualOffset.value > 0.5f) {
-                visualOffset.animateTo(
-                    targetValue = 0f,
-                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                )
+            if (!latestIsRefreshing && tracker.rawPullPx == 0f && offsetPxState.floatValue > 0.5f) {
+                animateOffsetTo(0f)
             }
         }
     }
@@ -250,20 +309,34 @@ fun ParcelPullToRefreshBox(
     ) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (latestIsRefreshing || source != NestedScrollSource.UserInput) return Offset.Zero
-                if (rawPullPx > 0f && available.y < 0f) {
-                    if (visualOffset.value <= 0.5f) {
-                        // 仍在死区内未展开视觉提示，直接归零并放行正常列表滚动
-                        rawPullPx = 0f
+                if (latestShowRefreshing || source != NestedScrollSource.UserInput) return Offset.Zero
+                if (tracker.rawPullPx > 0f && available.y < 0f) {
+                    if (offsetPxState.floatValue <= 0.5f) {
+                        tracker.rawPullPx = 0f
+                        tracker.pullLocked = false
                         crossedThreshold = false
                         return Offset.Zero
                     }
-                    val prev = rawPullPx
+                    tracker.settleJob?.cancel()
+                    tracker.animTargetPx = null
+                    val prev = tracker.rawPullPx
                     val next = (prev + available.y).coerceAtLeast(deadZonePx)
-                    val nextVisual = computeVisualOffset(next)
-                    rawPullPx = if (nextVisual <= 0.5f) 0f else next
+                    val nextVisual = computePullVisualOffset(
+                        rawPullPx = next,
+                        deadZonePx = deadZonePx,
+                        triggerFingerTravelPx = triggerFingerTravelPx,
+                        triggerVisualPx = triggerVisualPx,
+                        maxVisualPx = maxVisualPx,
+                    )
+                    if (nextVisual <= 0.5f) {
+                        tracker.rawPullPx = 0f
+                        tracker.pullLocked = false
+                        offsetPxState.floatValue = 0f
+                    } else {
+                        tracker.rawPullPx = next
+                        offsetPxState.floatValue = nextVisual
+                    }
                     crossedThreshold = nextVisual >= triggerVisualPx
-                    scope.launch { visualOffset.snapTo(nextVisual) }
                     return Offset(0f, next - prev)
                 }
                 return Offset.Zero
@@ -274,29 +347,42 @@ fun ParcelPullToRefreshBox(
                 available: Offset,
                 source: NestedScrollSource,
             ): Offset {
-                if (latestIsRefreshing || source != NestedScrollSource.UserInput) return Offset.Zero
-                if (consumed.y != 0f || abs(consumed.x) > 0f) {
-                    hadListScrollInGesture = true
+                if (latestShowRefreshing || source != NestedScrollSource.UserInput) return Offset.Zero
+                if (abs(consumed.y) > 0.5f || abs(consumed.x) > 0.5f) {
+                    tracker.hadListScrollInGesture = true
                     return Offset.Zero
                 }
-                if (hadListScrollInGesture) return Offset.Zero
-                if (available.y > 0f && available.y > abs(available.x) * 1.6f) {
-                    rawPullPx += available.y
-                    val nextVisual = computeVisualOffset(rawPullPx)
+                if (tracker.hadListScrollInGesture) return Offset.Zero
+                val allowVerticalPull = available.y > 0f &&
+                    (tracker.pullLocked || available.y > abs(available.x) * 1.25f)
+                if (allowVerticalPull) {
+                    tracker.settleJob?.cancel()
+                    tracker.animTargetPx = null
+                    tracker.rawPullPx += available.y
+                    if (tracker.rawPullPx > deadZonePx) {
+                        tracker.pullLocked = true
+                    }
+                    val nextVisual = computePullVisualOffset(
+                        rawPullPx = tracker.rawPullPx,
+                        deadZonePx = deadZonePx,
+                        triggerFingerTravelPx = triggerFingerTravelPx,
+                        triggerVisualPx = triggerVisualPx,
+                        maxVisualPx = maxVisualPx,
+                    )
                     val nowCrossed = nextVisual >= triggerVisualPx
                     if (nowCrossed && !crossedThreshold) {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     }
                     crossedThreshold = nowCrossed
-                    scope.launch { visualOffset.snapTo(nextVisual) }
+                    offsetPxState.floatValue = nextVisual
                     return Offset(0f, available.y)
                 }
                 return Offset.Zero
             }
 
             override suspend fun onPreFling(available: Velocity): Velocity {
-                if (consumeNextFling) {
-                    consumeNextFling = false
+                if (tracker.consumeNextFling) {
+                    tracker.consumeNextFling = false
                     return Velocity(0f, available.y)
                 }
                 val consumed = settlePullOnRelease(fromPointerUp = false)
@@ -305,14 +391,9 @@ fun ParcelPullToRefreshBox(
         }
     }
 
-    val currentOffsetPx = visualOffset.value
-    val indicatorHeightDp = with(density) { currentOffsetPx.coerceAtLeast(0f).toDp() }
-    val indicatorAlpha = if (isRefreshing) 1f else (currentOffsetPx / (triggerVisualPx * 0.65f)).coerceIn(0f, 1f)
-    val arrowRotation by animateFloatAsState(
-        targetValue = if (crossedThreshold) 180f else 0f,
-        animationSpec = tween(durationMillis = 180),
-        label = "ptr_arrow_rotation",
-    )
+    val indicatorVisible by remember {
+        derivedStateOf { latestShowRefreshing || offsetPxState.floatValue > 0.5f }
+    }
 
     Box(
         modifier = modifier
@@ -320,8 +401,9 @@ fun ParcelPullToRefreshBox(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    hadListScrollInGesture = false
-                    consumeNextFling = false
+                    tracker.hadListScrollInGesture = false
+                    tracker.consumeNextFling = false
+                    tracker.pullLocked = false
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Final)
                         if (event.changes.none { it.pressed }) {
@@ -333,58 +415,90 @@ fun ParcelPullToRefreshBox(
             }
             .nestedScroll(nestedScrollConnection),
     ) {
-        // 顶部下拉提示区
-        if (currentOffsetPx > 1f || isRefreshing) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(indicatorHeightDp.coerceAtLeast(if (isRefreshing) 44.dp else 0.dp))
-                    .alpha(indicatorAlpha),
-                contentAlignment = Alignment.Center,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    if (isRefreshing) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                            color = ParcelPrimaryInk,
-                        )
-                        Text(
-                            text = "正在同步包裹…",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = InkMid,
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Outlined.ArrowDownward,
-                            contentDescription = null,
-                            tint = if (crossedThreshold) ParcelPrimaryInk else InkGray,
-                            modifier = Modifier
-                                .size(15.dp)
-                                .graphicsLayer { rotationZ = arrowRotation },
-                        )
-                        Text(
-                            text = if (crossedThreshold) "松手立即刷新" else "继续下拉刷新",
-                            fontSize = 12.sp,
-                            fontWeight = if (crossedThreshold) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (crossedThreshold) ParcelPrimaryInk else InkGray,
-                        )
-                    }
-                }
-            }
+        // 顶部下拉提示区：固定高度 + 纯 graphicsLayer 位移/淡入，拖拽期间零重测布局
+        if (indicatorVisible) {
+            ParcelPullIndicator(
+                isRefreshing = showRefreshing,
+                crossedThreshold = crossedThreshold,
+                refreshingText = refreshingText,
+                indicatorSlotHeightPx = refreshingVisualPx,
+                triggerVisualPx = triggerVisualPx,
+                offsetPxProvider = { offsetPxState.floatValue },
+            )
         }
 
-        // 内容区通过 graphicsLayer 视觉位移，零触控坐标抖动
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer { translationY = currentOffsetPx },
+        // 关闭内部系统 Overscroll 拉伸，避免 Android 12+ 边缘拉伸效果与自定义下拉位移互相争抢
+        CompositionLocalProvider(LocalOverscrollFactory provides null) {
+            // 内容区在绘制阶段读取位移，拖拽与回弹全程零重组、零触控坐标抖动
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { translationY = offsetPxState.floatValue },
+            ) {
+                content()
+            }
+        }
+    }
+}
+
+@Composable
+private fun ParcelPullIndicator(
+    isRefreshing: Boolean,
+    crossedThreshold: Boolean,
+    refreshingText: String,
+    indicatorSlotHeightPx: Float,
+    triggerVisualPx: Float,
+    offsetPxProvider: () -> Float,
+) {
+    val arrowRotation = animateFloatAsState(
+        targetValue = if (crossedThreshold) 180f else 0f,
+        animationSpec = tween(durationMillis = 160),
+        label = "ptr_arrow_rotation",
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .graphicsLayer {
+                val offset = offsetPxProvider()
+                translationY = (offset - indicatorSlotHeightPx) * 0.5f
+                alpha = if (isRefreshing) 1f else (offset / (triggerVisualPx * 0.55f)).coerceIn(0f, 1f)
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            content()
+            if (isRefreshing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 2.dp,
+                    color = ParcelPrimaryInk,
+                )
+                Text(
+                    text = refreshingText,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = InkMid,
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Outlined.ArrowDownward,
+                    contentDescription = null,
+                    tint = if (crossedThreshold) ParcelPrimaryInk else InkGray,
+                    modifier = Modifier
+                        .size(15.dp)
+                        .graphicsLayer { rotationZ = arrowRotation.value },
+                )
+                Text(
+                    text = if (crossedThreshold) "松手立即刷新" else "继续下拉刷新",
+                    fontSize = 12.sp,
+                    fontWeight = if (crossedThreshold) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (crossedThreshold) ParcelPrimaryInk else InkGray,
+                )
+            }
         }
     }
 }

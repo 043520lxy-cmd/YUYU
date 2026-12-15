@@ -26,6 +26,63 @@ import java.time.LocalDate
 
 const val DEFAULT_BASE_URL = "https://zfjwxt.xyc.edu.cn"
 
+/** 首页与服务页新手指引的阶段编号（持久化于 DataStore，完整走完一次后不再打扰）。 */
+object HomeCoachStage {
+    const val TEACHING_PROMPT = 0
+    const val XUEXITONG_PROMPT = 1
+    const val WAITING_TEACHING_LOGIN = 2
+    const val WAITING_XUEXITONG_LOGIN = 3
+    const val SERVICE_TAB_PROMPT = 4
+    const val SERVICE_SHOWER = 5
+    const val SERVICE_LAUNDRY = 6
+    const val SERVICE_PARCEL = 7
+    const val SERVICE_MAP = 8
+    const val SERVICE_REPAIR = 9
+    const val SERVICE_ELECTRICITY = 10
+    /** 首页引导已结束/跳过，等待用户首次进入「服务」总览页时自动启动 6 项服务引导。 */
+    const val WAITING_SERVICE_VISIT = 20
+    const val DONE = 100
+
+    fun isServiceTourStage(stage: Int): Boolean =
+        stage in SERVICE_SHOWER..SERVICE_ELECTRICITY
+
+    fun isPendingFirstServiceVisit(stage: Int): Boolean =
+        stage == SERVICE_TAB_PROMPT ||
+            stage == WAITING_SERVICE_VISIT ||
+            stage == TEACHING_PROMPT ||
+            stage == XUEXITONG_PROMPT ||
+            stage == WAITING_TEACHING_LOGIN ||
+            stage == WAITING_XUEXITONG_LOGIN
+
+    fun nextAfterTeachingDismiss(xuexitongLoggedIn: Boolean): Int =
+        if (xuexitongLoggedIn) SERVICE_TAB_PROMPT else XUEXITONG_PROMPT
+
+    /** 点击次按钮（「我知道了」/「跳过」）或点击黑蒙层空白时的阶段流转。 */
+    fun stageOnSecondaryAction(currentStage: Int, xuexitongLoggedIn: Boolean): Int = when (currentStage) {
+        TEACHING_PROMPT -> nextAfterTeachingDismiss(xuexitongLoggedIn)
+        XUEXITONG_PROMPT -> SERVICE_TAB_PROMPT
+        SERVICE_TAB_PROMPT -> WAITING_SERVICE_VISIT
+        else -> nextServiceStage(currentStage)
+    }
+
+    /** 系统返回键关闭当前引导时：首页阶段保留首次进入服务页引导机会，服务页巡礼中按返回则直接结束。 */
+    fun stageOnBackDismiss(currentStage: Int): Int =
+        if (isServiceTourStage(currentStage)) DONE else WAITING_SERVICE_VISIT
+
+    /** 用户首次进入「服务」总览页（未被子页或弹窗遮挡）时，若尚未做过服务页引导则自动启动。 */
+    fun stageOnEnterServiceHub(currentStage: Int): Int =
+        if (isPendingFirstServiceVisit(currentStage)) SERVICE_SHOWER else currentStage
+
+    fun nextServiceStage(currentStage: Int): Int = when (currentStage) {
+        SERVICE_SHOWER -> SERVICE_LAUNDRY
+        SERVICE_LAUNDRY -> SERVICE_PARCEL
+        SERVICE_PARCEL -> SERVICE_MAP
+        SERVICE_MAP -> SERVICE_REPAIR
+        SERVICE_REPAIR -> SERVICE_ELECTRICITY
+        else -> DONE
+    }
+}
+
 data class AppSettings(
     val account: String = "",
     val passwordEnc: String = "",
@@ -38,6 +95,8 @@ data class AppSettings(
     val welcomeInitialized: Boolean = false,
     val welcomeCompleted: Boolean = false,
     val welcomeStep: Int = 0,
+    /** 新手指引当前阶段，取值见 [HomeCoachStage]。 */
+    val homeCoachStage: Int = HomeCoachStage.TEACHING_PROMPT,
     /** 0 表示自动推算学期起始日 */
     val termStartEpochDay: Long = 0L,
     val termStartXnm: Int = 0,
@@ -64,8 +123,14 @@ data class AppSettings(
     val busyBlocks: List<BusyBlock> = emptyList(),
     /** 用户点了「不再提示这个版本」的版本号，同一个版本不再弹更新 */
     val skippedUpdateVersion: String = "",
+    /** 上次关闭可选更新的版本编号（同版本 24 小时内不自动重弹） */
+    val dismissedUpdateVersionCode: Int = 0,
+    /** 上次关闭可选更新的时间（毫秒） */
+    val dismissedUpdateAt: Long = 0L,
     /** 上次检查更新的时间（毫秒），用于自动检查的频控 */
     val lastUpdateCheckAt: Long = 0L,
+    /** Debug 构建临时联调接口基址覆写（release 忽略） */
+    val debugApiBaseOverride: String = "",
     /** 服务页自定义排序（按 ServiceEntry.id 持久化，前 7 项展示在首页 2×4 快捷网格） */
     val serviceOrder: List<String> = emptyList(),
 ) {
@@ -109,6 +174,8 @@ class SettingsStore(private val context: Context) {
         val welcomeInitialized = booleanPreferencesKey("welcome_initialized")
         val welcomeCompleted = booleanPreferencesKey("welcome_completed")
         val welcomeStep = intPreferencesKey("welcome_step")
+        val homeCoachDismissed = booleanPreferencesKey("home_coach_dismissed")
+        val homeCoachStage = intPreferencesKey("home_coach_stage")
         val termStart = longPreferencesKey("term_start_epoch_day")
         val termStartXnm = intPreferencesKey("term_start_xnm")
         val termStartTerm = intPreferencesKey("term_start_term")
@@ -125,7 +192,10 @@ class SettingsStore(private val context: Context) {
         val customCourses = stringPreferencesKey("custom_courses_json")
         val busyBlocks = stringPreferencesKey("busy_blocks_json")
         val skippedUpdateVersion = stringPreferencesKey("skipped_update_version")
+        val dismissedUpdateVersionCode = intPreferencesKey("dismissed_update_version_code")
+        val dismissedUpdateAt = longPreferencesKey("dismissed_update_at")
         val lastUpdateCheckAt = longPreferencesKey("last_update_check_at")
+        val debugApiBaseOverride = stringPreferencesKey("debug_api_base_override")
         val serviceOrder = stringPreferencesKey("service_order_json")
     }
 
@@ -141,6 +211,8 @@ class SettingsStore(private val context: Context) {
             welcomeInitialized = p[Keys.welcomeInitialized] ?: false,
             welcomeCompleted = p[Keys.welcomeCompleted] ?: false,
             welcomeStep = (p[Keys.welcomeStep] ?: 0).coerceIn(0, WelcomeProgress.LAST_STEP),
+            homeCoachStage = if (p[Keys.homeCoachDismissed] == true) HomeCoachStage.DONE
+                else (p[Keys.homeCoachStage] ?: HomeCoachStage.TEACHING_PROMPT).coerceIn(HomeCoachStage.TEACHING_PROMPT, HomeCoachStage.DONE),
             termStartEpochDay = p[Keys.termStart] ?: 0L,
             termStartXnm = p[Keys.termStartXnm] ?: 0,
             termStartTerm = p[Keys.termStartTerm] ?: 0,
@@ -165,7 +237,7 @@ class SettingsStore(private val context: Context) {
             customCourses = p[Keys.customCourses]
                 ?.let { raw ->
                     runCatching {
-                        Json.decodeFromString(ListSerializer(com.fengkao.timetable.data.model.CustomCourse.serializer()), raw)
+                        json.decodeFromString(ListSerializer(com.fengkao.timetable.data.model.CustomCourse.serializer()), raw)
                     }.getOrNull()
                 }
                 ?: emptyList(),
@@ -184,7 +256,10 @@ class SettingsStore(private val context: Context) {
                 }
                 ?: emptyList(),
             skippedUpdateVersion = p[Keys.skippedUpdateVersion].orEmpty(),
+            dismissedUpdateVersionCode = p[Keys.dismissedUpdateVersionCode] ?: 0,
+            dismissedUpdateAt = p[Keys.dismissedUpdateAt] ?: 0L,
             lastUpdateCheckAt = p[Keys.lastUpdateCheckAt] ?: 0L,
+            debugApiBaseOverride = p[Keys.debugApiBaseOverride].orEmpty(),
             serviceOrder = p[Keys.serviceOrder]
                 ?.let { raw -> runCatching { json.decodeFromString(HIDDEN_SERIALIZER, raw) }.getOrNull() }
                 ?: emptyList(),
@@ -199,7 +274,17 @@ class SettingsStore(private val context: Context) {
             p[Keys.welcomeInitialized] = true
             p[Keys.welcomeCompleted] = progress.completed
             p[Keys.welcomeStep] = progress.step
+            if (hasExistingProfile) {
+                p[Keys.homeCoachDismissed] = true
+                p[Keys.homeCoachStage] = HomeCoachStage.DONE
+            }
         }
+    }
+
+    suspend fun setHomeCoachStage(stage: Int) = context.dataStore.edit {
+        val clamped = stage.coerceIn(HomeCoachStage.TEACHING_PROMPT, HomeCoachStage.DONE)
+        it[Keys.homeCoachStage] = clamped
+        it[Keys.homeCoachDismissed] = clamped >= HomeCoachStage.DONE
     }
 
     suspend fun setWelcomeStep(step: Int) = context.dataStore.edit {
@@ -311,7 +396,7 @@ class SettingsStore(private val context: Context) {
     /** 添加/删除用户手动课程 */
     suspend fun addCustomCourse(c: com.fengkao.timetable.data.model.CustomCourse) = context.dataStore.edit { p ->
         val cur = runCatching {
-            Json.decodeFromString(ListSerializer(com.fengkao.timetable.data.model.CustomCourse.serializer()), p[Keys.customCourses] ?: "[]")
+            json.decodeFromString(ListSerializer(com.fengkao.timetable.data.model.CustomCourse.serializer()), p[Keys.customCourses] ?: "[]")
         }.getOrNull() ?: emptyList()
         p[Keys.customCourses] = json.encodeToString(
             ListSerializer(com.fengkao.timetable.data.model.CustomCourse.serializer()),
@@ -319,16 +404,23 @@ class SettingsStore(private val context: Context) {
         )
     }
 
-    suspend fun removeCustomCourse(c: com.fengkao.timetable.data.model.CustomCourse) = context.dataStore.edit { p ->
-        val cur = runCatching {
-            Json.decodeFromString(ListSerializer(com.fengkao.timetable.data.model.CustomCourse.serializer()), p[Keys.customCourses] ?: "[]")
-        }.getOrNull() ?: emptyList()
-        val next = cur.filterNot { it == c }
-        if (next.isEmpty()) p.remove(Keys.customCourses)
-        else p[Keys.customCourses] = json.encodeToString(
-            ListSerializer(com.fengkao.timetable.data.model.CustomCourse.serializer()),
-            next,
-        )
+    suspend fun removeCustomCourse(c: com.fengkao.timetable.data.model.CustomCourse) =
+        removeCustomCourses(listOf(c))
+
+    suspend fun removeCustomCourses(targets: Collection<com.fengkao.timetable.data.model.CustomCourse>) {
+        if (targets.isEmpty()) return
+        val toRemove = targets.toSet()
+        context.dataStore.edit { p ->
+            val cur = runCatching {
+                json.decodeFromString(ListSerializer(com.fengkao.timetable.data.model.CustomCourse.serializer()), p[Keys.customCourses] ?: "[]")
+            }.getOrNull() ?: emptyList()
+            val next = cur.filterNot { it in toRemove }
+            if (next.isEmpty()) p.remove(Keys.customCourses)
+            else p[Keys.customCourses] = json.encodeToString(
+                ListSerializer(com.fengkao.timetable.data.model.CustomCourse.serializer()),
+                next,
+            )
+        }
     }
 
     /** 设置总学费（元） */
@@ -357,9 +449,22 @@ class SettingsStore(private val context: Context) {
         it[Keys.skippedUpdateVersion] = version
     }
 
+    /** 记录用户关闭可选更新弹窗：同版本 24 小时内不自动重弹，手动检查可再次显示 */
+    suspend fun recordDismissedUpdate(versionCode: Int, at: Long = System.currentTimeMillis()) = context.dataStore.edit {
+        it[Keys.dismissedUpdateVersionCode] = versionCode
+        it[Keys.dismissedUpdateAt] = at
+    }
+
     /** 记录一次检查更新的时间（自动检查的频控用） */
     suspend fun setLastUpdateCheckAt(at: Long) = context.dataStore.edit {
         it[Keys.lastUpdateCheckAt] = at
+    }
+
+    /** Debug 联调临时接口基址（空字符串表示恢复默认） */
+    suspend fun setDebugApiBaseOverride(url: String) = context.dataStore.edit {
+        val cleaned = url.trim().trimEnd('/')
+        if (cleaned.isEmpty()) it.remove(Keys.debugApiBaseOverride)
+        else it[Keys.debugApiBaseOverride] = cleaned
     }
 
     /** 持久化校园服务排序（空列表表示恢复默认顺序） */

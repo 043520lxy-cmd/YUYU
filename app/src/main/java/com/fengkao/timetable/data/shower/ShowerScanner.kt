@@ -12,7 +12,16 @@ import android.os.Build
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 
-data class NearbyShower(val name: String, val mac: String, val rssi: Int)
+data class NearbyShower(
+    val name: String,
+    val mac: String,
+    val rssi: Int,
+    val resolvedName: String? = null,
+    val resolving: Boolean = false,
+    val device: ShowerDevice? = null,
+) {
+    val displayName: String get() = resolvedName?.takeIf { it.isNotBlank() } ?: name
+}
 
 /** Finds nearby water meters for binding; valve control uses a separate GATT connection. */
 class ShowerScanner(private val context: Context) {
@@ -44,3 +53,57 @@ class ShowerScanner(private val context: Context) {
 }
 
 internal fun isShowerBroadcast(name: String) = name.contains("KLCXKJ-Water", ignoreCase = true)
+
+internal fun normalizeShowerMacKey(mac: String): String =
+    mac.replace(":", "").replace("-", "").uppercase()
+
+/**
+ * 合并新扫到的蓝牙广播记录：
+ * - 按归一化 MAC 去重，保留已经查到的设备真实名称与解析中状态；
+ * - 若本地已绑定设备中已有该 MAC，立即回填设备名称；
+ * - 按信号强度（RSSI）降序排列。
+ */
+internal fun mergeNearbyShower(
+    current: List<NearbyShower>,
+    scanned: NearbyShower,
+    knownDevice: ShowerDevice? = null,
+    willResolve: Boolean = false,
+): List<NearbyShower> {
+    val targetKey = normalizeShowerMacKey(scanned.mac)
+    val existing = current.firstOrNull { normalizeShowerMacKey(it.mac) == targetKey }
+    val resolvedDevice = existing?.device ?: knownDevice
+    val resolvedName = existing?.resolvedName?.takeIf { it.isNotBlank() }
+        ?: resolvedDevice?.name?.takeIf { it.isNotBlank() }
+    val resolving = when {
+        resolvedName != null -> false
+        existing != null -> existing.resolving || willResolve
+        else -> willResolve
+    }
+    val merged = NearbyShower(
+        name = scanned.name,
+        mac = scanned.mac,
+        rssi = scanned.rssi,
+        resolvedName = resolvedName,
+        resolving = resolving,
+        device = resolvedDevice,
+    )
+    return (current.filterNot { normalizeShowerMacKey(it.mac) == targetKey } + merged)
+        .sortedWith(compareByDescending<NearbyShower> { it.rssi }.thenBy { normalizeShowerMacKey(it.mac) })
+}
+
+/** 回填 `/device/info/mac` 接口返回的真实设备名称（失败时仅结束加载态，保留广播名兜底）。 */
+internal fun applyResolvedNearbyShower(
+    current: List<NearbyShower>,
+    mac: String,
+    device: ShowerDevice?,
+): List<NearbyShower> {
+    val targetKey = normalizeShowerMacKey(mac)
+    return current.map { item ->
+        if (normalizeShowerMacKey(item.mac) != targetKey) item
+        else item.copy(
+            resolvedName = device?.name?.takeIf { it.isNotBlank() } ?: item.resolvedName,
+            resolving = false,
+            device = device ?: item.device,
+        )
+    }
+}

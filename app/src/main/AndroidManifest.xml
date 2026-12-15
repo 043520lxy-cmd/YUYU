@@ -1,8 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -35,6 +42,8 @@
     <application
         android:name=".TimetableApp"
         android:allowBackup="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -55,8 +64,23 @@
             </intent-filter>
         </activity>
 
-        <activity android:name=".widget.ServiceWidgetActivity" android:exported="false" android:label="组件设备绑定" />
-        <activity android:name=".widget.ServiceWidgetPreviewActivity" android:exported="false" android:label="生活服务组件" />
+        <activity android:name=".widget.ServiceWidgetActivity" android:exported="false" android:label="洗澡组件绑定" />
+
+        <!-- 统一竖屏二维码扫描页（替代 ZXing 默认横屏且含中央红线的 CaptureActivity） -->
+        <activity
+            android:name=".ui.scan.QrScanActivity"
+            android:clearTaskOnLaunch="true"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:stateNotNeeded="true"
+            android:theme="@style/Theme.Timetable.Scanner"
+            android:windowSoftInputMode="stateAlwaysHidden" />
+
+        <!-- 兜底覆盖 ZXing 库的默认 sensorLandscape，避免任何路径误触横屏 -->
+        <activity
+            android:name="com.journeyapps.barcodescanner.CaptureActivity"
+            android:screenOrientation="portrait"
+            tools:replace="android:screenOrientation" />
 
         <!-- 课程笔记提醒的精确闹钟回执（笔记到点发系统通知） -->
         <receiver
@@ -67,9 +91,11 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.TIME_SET" />
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
-        <!-- 校园洗衣完成提醒的精确闹钟回执（到点发系统通知并支持开机/改时区重排） -->
+        <!-- 校园洗衣完成提醒的精确闹钟回执（到点发系统通知并支持开机/改时区/权限变更重排） -->
         <receiver
             android:name=".data.laundry.LaundryReminderReceiver"
             android:exported="false">
@@ -78,32 +104,76 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.TIME_SET" />
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
-        <receiver android:name=".widget.WaterControlWidgetProvider" android:exported="false" android:label="@string/water_control_widget_label">
-            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
-            <meta-data android:name="android.appwidget.provider" android:resource="@xml/water_control_widget" />
+        <!-- 学习通后台轮询闹钟回执（结合 WorkManager 双保险，支持开机与精确闹钟权限恢复） -->
+        <receiver
+            android:name=".data.xuexitong.XuexitongPollReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.fengkao.timetable.XUEXITONG_POLL_TICK" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
+            </intent-filter>
         </receiver>
-        <receiver android:name=".widget.ShowerControlWidgetProvider" android:exported="false" android:label="@string/shower_control_widget_label">
+        <!-- 内部非导出广播接收器：承载闹钟刷新、洗衣完工消退、快递翻页与添加成功回执 -->
+        <receiver
+            android:name=".widget.WidgetActionReceiver"
+            android:exported="false" />
+
+        <receiver android:name=".widget.ShowerControlWidgetProvider" android:exported="true" android:label="@string/shower_control_widget_label">
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/shower_control_widget" />
         </receiver>
 
-        <!-- Widget 真机预览 + 一键添加（仅本地数据渲染，无敏感操作） -->
+        <!-- 2×2：校园洗衣 Widget（替代原喝水组件） -->
+        <receiver
+            android:name=".widget.LaundryWidgetProvider"
+            android:exported="true"
+            android:label="@string/laundry_widget_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/laundry_widget_2x2" />
+        </receiver>
+
+        <!-- 2×2：校园快递 Widget -->
+        <receiver
+            android:name=".widget.ParcelWidgetProvider"
+            android:exported="true"
+            android:label="@string/parcel_widget_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/parcel_widget_2x2" />
+        </receiver>
+
+        <!-- 桌面小组件统一预览与一键添加中心 -->
         <activity
             android:name=".widget.WidgetPreviewActivity"
             android:exported="true"
-            android:label="Widget 预览" />
+            android:label="桌面小组件" />
 
         <!-- 2×2：小尺寸核心 Widget -->
         <receiver
             android:name=".widget.Widget2x2Provider"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/widget_2x2_label">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                 <action android:name="android.appwidget.action.APPWIDGET_OPTIONS_CHANGED" />
-                <action android:name="com.fengkao.timetable.widget.ALARM_TICK" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.TIME_SET" />
                 <action android:name="android.intent.action.DATE_CHANGED" />
@@ -117,12 +187,11 @@
         <!-- 4×2：信息增强 Widget -->
         <receiver
             android:name=".widget.Widget4x2Provider"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/widget_4x2_label">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                 <action android:name="android.appwidget.action.APPWIDGET_OPTIONS_CHANGED" />
-                <action android:name="com.fengkao.timetable.widget.ALARM_TICK" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.TIME_SET" />
                 <action android:name="android.intent.action.DATE_CHANGED" />
@@ -132,5 +201,35 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/next_class_widget_4x2" />
         </receiver>
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <service
+            android:name=".data.update.ApkDownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- 校园洗衣进行中实时倒计时与状态核对前台服务（洗完自动关闭） -->
+        <service
+            android:name=".data.laundry.LaundryMonitorService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- 学习通用户主动开启的极速实时通知监听前台服务（无服务端推送时的本地保活） -->
+        <service
+            android:name=".data.xuexitong.XuexitongLiveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-enabled real-time local polling for Xuexitong campus notices without a push server" />
+        </service>
     </application>
 </manifest>

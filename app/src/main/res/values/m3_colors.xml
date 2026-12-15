@@ -1,41 +1,62 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 课表 Widget 色板（1:1 设计稿规格，浅色） -->
+<!-- 余屿桌面小组件统一色板（浅色：纯净白卡 + 六态同源语义色） -->
 <resources>
     <color name="w_card">#FFFFFF</color>
     <color name="w_text">#1C1B1F</color>
     <color name="w_text2">#49454F</color>
     <color name="w_text3">#8A8F99</color>
-    <color name="w_divider">#F0F1F4</color>
-    <color name="w_weather">#55B1F3</color>
+    <color name="w_divider">#ECEEF2</color>
+    <color name="w_weather">#3B82F6</color>
+    <color name="w_weather_sun">#F59E0B</color>
+    <color name="w_weather_cloud">#64748B</color>
+    <color name="w_weather_rain">#3B82F6</color>
+    <color name="w_weather_snow">#38BDF8</color>
     <color name="w_check_gray">#9AA0A6</color>
 
-    <color name="w_green">#2EA049</color>
-    <color name="w_green_badge">#E4F4E7</color>
-    <color name="w_green_soft">#F2FAF3</color>
+    <!-- 森屿绿（正在上课 / 洗好请取衣 / 正在用水） -->
+    <color name="w_green">#238842</color>
+    <color name="w_green_badge">#DCF4E3</color>
+    <color name="w_green_soft">#EFFAF2</color>
+    <color name="w_green_cta">#238842</color>
 
-    <color name="w_blue">#2E6BE6</color>
-    <color name="w_blue_num">#245CC5</color>
-    <color name="w_blue_badge">#DEE9FD</color>
-    <color name="w_blue_soft">#F2F7FE</color>
+    <!-- 余屿蓝（洗衣主色 / 课表即将上课） -->
+    <color name="w_blue">#174B8E</color>
+    <color name="w_blue_num">#174B8E</color>
+    <color name="w_blue_badge">#DCEBFC</color>
+    <color name="w_blue_soft">#F0F6FE</color>
+    <color name="w_blue_cta">#174B8E</color>
 
-    <color name="w_orange">#FB8A00</color>
-    <color name="w_orange_badge">#FDEBD4</color>
-    <color name="w_orange_soft">#FFF6EB</color>
+    <!-- 珊瑚橙（洗澡主色） -->
+    <color name="w_coral">#C04E2E</color>
+    <color name="w_coral_badge">#FBE2D8</color>
+    <color name="w_coral_soft">#FDF2EE</color>
+    <color name="w_coral_cta">#C04E2E</color>
 
-    <color name="w_red">#E0392E</color>
+    <!-- 暖琥珀（下一节课 / 今日结束 / 洗衣核对 / 洗澡待确认 / 快递派送） -->
+    <color name="w_orange">#D97706</color>
+    <color name="w_orange_badge">#FEF0D5</color>
+    <color name="w_orange_soft">#FFF8EB</color>
+    <color name="w_orange_cta">#D97706</color>
+
+    <!-- 警示红（洗澡正在用水关阀按钮） -->
+    <color name="w_red">#D93025</color>
     <color name="w_red_badge">#FDE4E2</color>
     <color name="w_red_soft">#FEF2F1</color>
+    <color name="w_red_cta">#D93025</color>
 
-    <color name="w_purple">#7C6BD6</color>
-    <color name="w_purple_badge">#ECE9FB</color>
-    <color name="w_purple_soft">#F6F2FE</color>
+    <!-- 丁香紫（校园快递主色 / 课间已下课） -->
+    <color name="w_purple">#6B42C6</color>
+    <color name="w_purple_badge">#E8DDFB</color>
+    <color name="w_purple_soft">#F5F0FE</color>
+    <color name="w_purple_cta">#6B42C6</color>
 
-    <color name="w_gray">#8A8F99</color>
-    <color name="w_gray_badge">#EFF0F3</color>
-    <color name="w_gray_soft">#F6F7F9</color>
+    <!-- 中性灰（今天无课 / 空态 / 未登录 / 未绑定） -->
+    <color name="w_gray">#6B7280</color>
+    <color name="w_gray_badge">#EEF0F4</color>
+    <color name="w_gray_soft">#F4F5F8</color>
 
-    <color name="w_dot0">#2EA049</color>
-    <color name="w_dot1">#3B82F6</color>
-    <color name="w_dot2">#FD9713</color>
-    <color name="w_dot3">#7E57C2</color>
+    <color name="w_dot0">#238842</color>
+    <color name="w_dot1">#2E6BE6</color>
+    <color name="w_dot2">#E68A00</color>
+    <color name="w_dot3">#7C5CE0</color>
 </resources>

@@ -11,6 +11,8 @@ import com.fengkao.timetable.data.model.CachedSchedule
 import com.fengkao.timetable.data.model.PeriodTime
 import com.fengkao.timetable.data.model.CourseChange
 import com.fengkao.timetable.widget.WidgetUpdater
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -49,15 +51,25 @@ data class MainUiState(
     val widgetCourseKey: String? = null,
     /** 点击学习通通知 → 首页自动打开通知中心抽屉 */
     val openNoticesRequested: Boolean = false,
+    /** 聚光灯引导请求打开教务登录弹窗 */
+    val teachingLoginRequested: Boolean = false,
+    /** 聚光灯引导第 2 步请求打开学习通登录弹窗 */
+    val xuexitongLoginRequested: Boolean = false,
     /** 点击笔记提醒 → 打开对应课程详情（值为课程名） */
     val noteCourseRequested: String? = null,
     val welcomeSaving: Boolean = false,
     val welcomeError: String? = null,
+    /** 是否从「我的 → 应用设置」重看欢迎页：退出后留在当前 Tab，不强制跳转课表首页 */
+    val welcomeReopened: Boolean = false,
     /** 正在检查更新 */
     val updateChecking: Boolean = false,
-    /** 查到新版本且用户没选「不再提示」时才非空：驱动首页弹窗 */
-    val updateAvailable: com.fengkao.timetable.data.update.UpdateInfo? = null,
-    /** 手动检查更新的一次性提示（已是最新 / 检查失败），显示在关于页 */
+    /** 主通道查到的可更新版本（即使暂不弹窗也会保留，供关于页展示） */
+    val backendUpdate: com.fengkao.timetable.data.update.UpdateCheckResult.Available? = null,
+    /** 降级到 GitHub 查到的新版本（仅提示与外链） */
+    val fallbackUpdate: com.fengkao.timetable.data.update.UpdateInfo? = null,
+    /** 更新弹窗是否处于显示状态（强更时始终为 true） */
+    val updateDialogVisible: Boolean = false,
+    /** 手动检查更新的一次性提示（已是最新 / 原因 / 检查失败），显示在关于页 */
     val updateHint: String? = null,
     /** 一次性提示是否为错误色 */
     val updateHintError: Boolean = false,
@@ -70,8 +82,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(MainUiState())
     val state: StateFlow<MainUiState> = _state.asStateFlow()
 
+    val apkDownloadState: StateFlow<com.fengkao.timetable.data.update.ApkDownloadState>
+        get() = container.apkDownloadManager.state
+
     private val today: LocalDate = TermCalculator.today()
     private var manualTermSelection = false
+    private var initialLaunchCheckDone = false
 
     init {
         bootstrap()
@@ -147,17 +163,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.IO) { container.notes.addImageBytes(bytes) }
 
     private fun bootstrap() = viewModelScope.launch {
-        var s = container.settings.first()
-        val cached = withContext(Dispatchers.IO) { container.cache.load() }
-        if (!s.welcomeInitialized) {
-            container.settings.initializeWelcome(s.account.isNotBlank() || cached != null)
-            s = container.settings.first()
-        }
         val calendarTerm = TermCalculator.autoTerm(today)
-        val currentCache = container.cache.load(calendarTerm)
-        // Keep showing the last good semester until the new one has actual courses.
-        val schedule = listOfNotNull(currentCache?.takeIf { it.courses.isNotEmpty() }, cached)
-            .maxWithOrNull(compareBy { schedule: CachedSchedule -> TermSpec(schedule.xnm, schedule.term).rank })
+        val (s, schedule) = withContext(Dispatchers.IO) {
+            coroutineScope {
+                val settingsDeferred = async { container.settings.first() }
+                val scheduleDeferred = async { container.cache.loadBestForBoot(calendarTerm) }
+                var loadedSettings = settingsDeferred.await()
+                val picked = scheduleDeferred.await()
+                if (!loadedSettings.welcomeInitialized) {
+                    container.settings.initializeWelcome(loadedSettings.account.isNotBlank() || picked != null)
+                    loadedSettings = container.settings.first()
+                }
+                loadedSettings to picked
+            }
+        }
         val term = schedule?.let { TermSpec(it.xnm, it.term) } ?: calendarTerm
         _state.update {
             it.copy(
@@ -185,14 +204,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun finishWelcome() {
         if (_state.value.welcomeSaving) return
+        val fromReopen = _state.value.welcomeReopened
         _state.update { it.copy(welcomeSaving = true, welcomeError = null) }
         viewModelScope.launch {
             try {
                 container.settings.completeWelcome()
                 val settings = container.settings.first()
-                _state.update { it.copy(settings = settings, selectedTab = 0) }
+                _state.update {
+                    it.copy(
+                        settings = settings,
+                        selectedTab = if (fromReopen) it.selectedTab else 0,
+                        welcomeReopened = false,
+                    )
+                }
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: Exception) { _state.update { it.copy(welcomeError = "设置完成状态保存失败，请重试") } }
+            catch (_: Exception) { _state.update { it.copy(welcomeError = "欢迎页状态保存失败，请重试") } }
             finally { _state.update { it.copy(welcomeSaving = false) } }
         }
     }
@@ -200,8 +226,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun reopenWelcome() = viewModelScope.launch {
         container.settings.restartWelcome()
         val settings = container.settings.first()
-        _state.update { it.copy(settings = settings, welcomeError = null) }
+        _state.update { it.copy(settings = settings, welcomeError = null, welcomeReopened = true) }
     }
+
+    /** 更新首页与服务页聚光灯引导阶段（乐观更新 + 持久化）。 */
+    fun setHomeCoachStage(stage: Int) {
+        val clamped = stage.coerceIn(
+            com.fengkao.timetable.data.local.HomeCoachStage.TEACHING_PROMPT,
+            com.fengkao.timetable.data.local.HomeCoachStage.DONE,
+        )
+        if (_state.value.settings.homeCoachStage == clamped) return
+        _state.update { it.copy(settings = it.settings.copy(homeCoachStage = clamped)) }
+        viewModelScope.launch { container.settings.setHomeCoachStage(clamped) }
+    }
+
+    fun requestTeachingLogin() = _state.update { it.copy(selectedTab = 0, teachingLoginRequested = true) }
+
+    fun consumeTeachingLoginRequest() = _state.update { it.copy(teachingLoginRequested = false) }
+
+    fun requestXuexitongLogin() = _state.update { it.copy(selectedTab = 0, xuexitongLoginRequested = true) }
+
+    fun consumeXuexitongLoginRequest() = _state.update { it.copy(xuexitongLoginRequested = false) }
 
     fun termStartOf(s: AppSettings, term: TermSpec): LocalDate =
         s.termStartFor(term)
@@ -438,6 +483,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         reloadSettings()
     }
 
+    /** 批量删除同一手动课程的全部时段 */
+    fun removeCustomCourses(list: Collection<com.fengkao.timetable.data.model.CustomCourse>) = viewModelScope.launch {
+        container.settings.removeCustomCourses(list)
+        reloadSettings()
+    }
+
     /** 恢复全部被隐藏的课程 */
     fun restoreAllCourses() {
         viewModelScope.launch {
@@ -479,67 +530,222 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         refreshWidgets()
     }
 
-    // ---------------- 检查更新 ----------------
+    // ---------------- 检查更新与下载 ----------------
 
     /**
-     * 检查 GitHub 上是否有更新的 Release。
-     *
-     * @param manual 手动点「检查更新」：结果要回显（已是最新 / 失败）；
-     * 自动检查只在后台默默失败（断网、被墙、GitHub 抽风时弹错误框只会吓人）。
+     * 主备双通道检查更新：
+     * - 优先请求自建后端 `GET /api/app/v1/versions/check`；
+     * - 仅当主通道网络失败或 5xx/503 时降级到 GitHub Releases（仅提示与外链）；
+     * - 关闭可选更新后，同 `versionCode` 24 小时内不自动重弹，手动检查可再次显示；
+     * - 强更（`forceUpdate=true`）始终弹窗，检查网络失败允许进入 App 后续重试。
      */
-    fun checkUpdate(manual: Boolean = false) {
+    fun checkUpdate(manual: Boolean = false, forceShowDialog: Boolean = false) {
         if (_state.value.updateChecking) return
         _state.update { it.copy(updateChecking = true, updateHint = if (manual) null else it.updateHint) }
         viewModelScope.launch {
-            val current = com.fengkao.timetable.BuildConfig.VERSION_NAME
-            val checker = com.fengkao.timetable.data.update.UpdateChecker(currentVersion = current)
-            val result = checker.check()
             val settings = container.settings.first()
-            runCatching { container.settings.setLastUpdateCheckAt(System.currentTimeMillis()) }
-            val found = result.getOrNull()
+            val apiBase = com.fengkao.timetable.data.update.AppBackendConfig.resolveApiBase(settings.debugApiBaseOverride)
+            val channel = com.fengkao.timetable.data.update.AppBackendConfig.channel()
+            val versionCode = com.fengkao.timetable.BuildConfig.VERSION_CODE
+            val versionName = com.fengkao.timetable.BuildConfig.VERSION_NAME
+            val packageName = com.fengkao.timetable.BuildConfig.APPLICATION_ID
+            val androidSdk = android.os.Build.VERSION.SDK_INT
+
+            val result = container.updateClient.checkWithFallback(
+                apiBase = apiBase,
+                packageName = packageName,
+                channel = channel,
+                versionCode = versionCode,
+                versionName = versionName,
+                androidSdk = androidSdk,
+            )
+            val now = System.currentTimeMillis()
+            runCatching { container.settings.setLastUpdateCheckAt(now) }
+
             _state.update { st ->
-                when {
-                    found == null -> st.copy(
-                        updateChecking = false,
-                        updateHint = if (manual) "检查更新失败，请检查网络后重试" else null,
-                        updateHintError = manual,
-                    )
-                    !found.newer -> st.copy(
-                        updateChecking = false,
-                        updateHint = if (manual) "已是最新版本 ${current}" else null,
-                        updateHintError = false,
-                        updateAvailable = null,
-                    )
-                    // 用户点过「不再提示这个版本」：安静跳过，不打扰
-                    found.version == settings.skippedUpdateVersion -> st.copy(
-                        updateChecking = false,
-                        updateHint = if (manual) "发现新版本 ${found.version}（已设为不再提示）" else null,
-                        updateHintError = false,
-                        updateAvailable = null,
-                    )
-                    else -> st.copy(updateChecking = false, updateHint = null, updateAvailable = found)
+                when (result) {
+                    is com.fengkao.timetable.data.update.UpdateCheckResult.Available -> {
+                        val dismissedRecently = !result.forceUpdate &&
+                            !manual &&
+                            !forceShowDialog &&
+                            settings.dismissedUpdateVersionCode == result.release.versionCode &&
+                            (now - settings.dismissedUpdateAt) < OPTIONAL_DISMISS_COOLDOWN_MS
+                        st.copy(
+                            updateChecking = false,
+                            backendUpdate = result,
+                            fallbackUpdate = null,
+                            updateDialogVisible = if (result.forceUpdate) true else !dismissedRecently,
+                            updateHint = null,
+                            updateHintError = false,
+                        )
+                    }
+                    is com.fengkao.timetable.data.update.UpdateCheckResult.NoUpdate -> {
+                        val hint = com.fengkao.timetable.data.update.UpdateNoUpdateReason.userHint(
+                            result.reason,
+                            versionName,
+                        )
+                        st.copy(
+                            updateChecking = false,
+                            backendUpdate = null,
+                            fallbackUpdate = null,
+                            updateDialogVisible = false,
+                            updateHint = if (manual || forceShowDialog) hint else null,
+                            updateHintError = false,
+                        )
+                    }
+                    is com.fengkao.timetable.data.update.UpdateCheckResult.FallbackAvailable -> {
+                        val skipped = !manual && !forceShowDialog && result.github.version == settings.skippedUpdateVersion
+                        st.copy(
+                            updateChecking = false,
+                            backendUpdate = null,
+                            fallbackUpdate = result.github,
+                            updateDialogVisible = !skipped,
+                            updateHint = if (manual && skipped) "发现新版本 ${result.github.version}" else null,
+                            updateHintError = false,
+                        )
+                    }
+                    is com.fengkao.timetable.data.update.UpdateCheckResult.FallbackUpToDate -> {
+                        st.copy(
+                            updateChecking = false,
+                            backendUpdate = null,
+                            fallbackUpdate = null,
+                            updateDialogVisible = false,
+                            updateHint = if (manual) "已是最新版本 $versionName" else null,
+                            updateHintError = false,
+                        )
+                    }
+                    is com.fengkao.timetable.data.update.UpdateCheckResult.Error -> {
+                        st.copy(
+                            updateChecking = false,
+                            updateHint = if (manual) result.message else null,
+                            updateHintError = manual,
+                        )
+                    }
                 }
             }
         }
     }
 
-    /** 关掉更新弹窗（「以后再说」），不记住任何东西，下次仍会提示 */
-    fun dismissUpdatePrompt() = _state.update { it.copy(updateAvailable = null) }
+    /** 冷启动异步检查（每次进程冷启动检查一次）。 */
+    fun launchCheckUpdate() {
+        if (initialLaunchCheckDone) return
+        initialLaunchCheckDone = true
+        checkUpdate(manual = false)
+    }
 
-    /** 用户选择「这个版本不再提示」 */
+    /** 回到前台时调用：刷新安装权限状态、补报未完成统计、且距上次检查 ≥ 6 小时则自动检查更新。 */
+    fun onAppForegrounded() {
+        container.apkDownloadManager.refreshInstallPermissionState()
+        viewModelScope.launch {
+            runCatching { container.downloadStatsReporter.flushPending() }
+            if (!initialLaunchCheckDone) return@launch
+            val s = container.settings.first()
+            val now = System.currentTimeMillis()
+            if (now - s.lastUpdateCheckAt >= FOREGROUND_CHECK_INTERVAL_MS) {
+                checkUpdate(manual = false)
+            }
+        }
+    }
+
+    /** 打开更新弹窗（来自关于页点击或下载进度/就绪通知点击）。 */
+    fun openUpdateDialog() {
+        container.apkDownloadManager.bringToForeground()
+        val activeDownload = container.apkDownloadManager.state.value
+        val recoveredFromDownload = when (activeDownload) {
+            is com.fengkao.timetable.data.update.ApkDownloadState.Downloading ->
+                com.fengkao.timetable.data.update.UpdateCheckResult.Available(
+                    activeDownload.release, activeDownload.forceUpdate, 0, activeDownload.apiBase, null,
+                )
+            is com.fengkao.timetable.data.update.ApkDownloadState.Verifying ->
+                com.fengkao.timetable.data.update.UpdateCheckResult.Available(
+                    activeDownload.release, activeDownload.forceUpdate, 0, activeDownload.apiBase, null,
+                )
+            is com.fengkao.timetable.data.update.ApkDownloadState.ReadyToInstall ->
+                com.fengkao.timetable.data.update.UpdateCheckResult.Available(
+                    activeDownload.release, activeDownload.forceUpdate, 0, activeDownload.apiBase, null,
+                )
+            is com.fengkao.timetable.data.update.ApkDownloadState.Paused ->
+                com.fengkao.timetable.data.update.UpdateCheckResult.Available(
+                    activeDownload.release, activeDownload.forceUpdate, 0, activeDownload.apiBase, null,
+                )
+            is com.fengkao.timetable.data.update.ApkDownloadState.Error ->
+                com.fengkao.timetable.data.update.UpdateCheckResult.Available(
+                    activeDownload.release, activeDownload.forceUpdate, 0, activeDownload.apiBase, null,
+                )
+            com.fengkao.timetable.data.update.ApkDownloadState.Idle -> null
+        }
+        _state.update { st ->
+            val targetBackend = st.backendUpdate ?: recoveredFromDownload
+            if (targetBackend != null || st.fallbackUpdate != null) {
+                st.copy(backendUpdate = targetBackend, updateDialogVisible = true)
+            } else {
+                st
+            }
+        }
+        if (_state.value.backendUpdate == null && _state.value.fallbackUpdate == null) {
+            checkUpdate(manual = true)
+        }
+    }
+
+    /** 关闭可选更新弹窗：同版本 24 小时内不再自动弹窗，手动检查可再次显示。 */
+    fun dismissUpdatePrompt() {
+        val current = _state.value.backendUpdate
+        if (current?.forceUpdate == true) return
+        _state.update { it.copy(updateDialogVisible = false) }
+        if (current != null) {
+            viewModelScope.launch {
+                runCatching { container.settings.recordDismissedUpdate(current.release.versionCode) }
+            }
+        }
+    }
+
+    /** GitHub 降级通道「这个版本不再提示」 */
     fun skipUpdateVersion(version: String) {
-        _state.update { it.copy(updateAvailable = null) }
+        _state.update { it.copy(updateDialogVisible = false) }
         viewModelScope.launch { runCatching { container.settings.skipUpdateVersion(version) } }
     }
 
-    /** 冷启动自动检查：距上次检查超过 12 小时才查，避免每次杀进程回来都打 GitHub */
-    fun autoCheckUpdate() {
-        viewModelScope.launch {
-            val s = container.settings.first()
-            val now = System.currentTimeMillis()
-            if (now - s.lastUpdateCheckAt < 12 * 60 * 60 * 1000L) return@launch
-            checkUpdate(manual = false)
-        }
+    fun startUpdateDownload() {
+        val update = _state.value.backendUpdate ?: return
+        container.apkDownloadManager.startOrResume(
+            release = update.release,
+            apiBase = update.apiBase,
+            forceUpdate = update.forceUpdate,
+            onReleaseRevoked404 = {
+                viewModelScope.launch {
+                    checkUpdate(manual = false, forceShowDialog = true)
+                }
+            },
+        )
+    }
+
+    fun pauseUpdateDownload() = container.apkDownloadManager.pause()
+
+    fun moveUpdateDownloadToBackground() {
+        if (_state.value.backendUpdate?.forceUpdate == true) return
+        container.apkDownloadManager.moveToBackground()
+        _state.update { it.copy(updateDialogVisible = false) }
+    }
+
+    fun installDownloadedApk(context: android.content.Context) {
+        val ready = container.apkDownloadManager.state.value as? com.fengkao.timetable.data.update.ApkDownloadState.ReadyToInstall
+            ?: return
+        val res = com.fengkao.timetable.data.update.ApkInstaller.launchInstall(context, ready.apkFile)
+        container.apkDownloadManager.markInstallResult(res)
+    }
+
+    fun openInstallPermissionSettings(context: android.content.Context) {
+        com.fengkao.timetable.data.update.ApkInstaller.openInstallPermissionSettings(context)
+    }
+
+    fun setDebugApiBaseOverride(url: String) = viewModelScope.launch {
+        container.settings.setDebugApiBaseOverride(url)
+        reloadSettings()
+    }
+
+    companion object {
+        private const val FOREGROUND_CHECK_INTERVAL_MS = 6L * 60 * 60 * 1000L
+        private const val OPTIONAL_DISMISS_COOLDOWN_MS = 24L * 60 * 60 * 1000L
     }
 
     /** 保存校园服务自定义排序（乐观更新 UI + 持久化到 DataStore）。 */

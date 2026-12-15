@@ -76,11 +76,21 @@ internal fun SettingsSwitchItem(title: String, icon: ImageVector, subtitle: Stri
 }
 
 @Composable
-internal fun AccountItem(title: String, icon: ImageVector, account: String, loggedIn: Boolean, busy: Boolean, onClick: () -> Unit, divider: Boolean = false) {
+internal fun AccountItem(
+    title: String,
+    icon: ImageVector,
+    account: String,
+    loggedIn: Boolean,
+    busy: Boolean,
+    onClick: () -> Unit,
+    divider: Boolean = false,
+    statusText: String? = null,
+) {
     SettingsRow(title, icon, account.ifBlank { "未登录" }, true, false, onClick) {
         val tint = if (loggedIn) BrandGreen else InkGray
+        val badgeLabel = statusText ?: if (loggedIn) "已登录" else "未登录"
         if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = BrandGreen)
-        else Text(if (loggedIn) "已登录" else "未登录", color = tint, fontSize = 11.sp,
+        else Text(badgeLabel, color = tint, fontSize = 11.sp,
             modifier = Modifier.clip(RoundedCornerShape(20.dp)).background(tint.copy(alpha = 0.10f)).padding(horizontal = 9.dp, vertical = 5.dp))
         Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = InkGray, modifier = Modifier.size(20.dp))
     }

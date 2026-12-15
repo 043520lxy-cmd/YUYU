@@ -111,22 +111,45 @@ fun SmartNoticeCard(
     now: Long,
     /** 课表异动条数：通知面第三行的汇总里要报「还有几项调课」。 */
     changesCount: Int = 0,
+    /** 是否已登录教务系统：未登录时默认置顶「登录教务系统」引导面，上滑仍可切至学习通面。 */
+    teachingLoggedIn: Boolean = true,
+    /** 外部引导指定展示面（0=学习通面，1=教务/下节课面，null=按默认策略）。 */
+    preferredFace: Int? = null,
     backdrop: Backdrop,
     onOpenCenter: () -> Unit,
     onConnect: () -> Unit,
+    onConnectTeaching: () -> Unit = {},
 ) {
-    val autoFocus = nextClass?.autoFocus == true
-    val canToggle = nextClass != null
+    val showTeachingFace = !teachingLoggedIn
+    val autoFocus = showTeachingFace || nextClass?.autoFocus == true
+    val canToggle = showTeachingFace || nextClass != null
     val scope = rememberCoroutineScope()
 
     // 牌堆模型：整数位表示「当前谁在最上面」，小数部分表示「最上面这张被抽走了多少」。
     // 只允许向上抽（向下拖会被夹到 0），抽满一张后整数位进一，等效于把抽走的牌塞回
     // 牌堆底部、露出下一张——两张卡就这样循环对调。
-    val pos = remember { Animatable(if (autoFocus && canToggle) 1f else 0f) }
-    LaunchedEffect(autoFocus, canToggle) {
-        if (!canToggle) return@LaunchedEffect
-        val target = if (autoFocus) 1f else 0f
-        pos.animateTo(target, tween(220))
+    val initialFace = when {
+        !canToggle -> 0f
+        preferredFace != null -> (preferredFace and 1).toFloat()
+        autoFocus -> 1f
+        else -> 0f
+    }
+    val pos = remember { Animatable(initialFace) }
+    LaunchedEffect(autoFocus, canToggle, showTeachingFace, preferredFace) {
+        val targetIndex = when {
+            !canToggle -> 0
+            preferredFace != null -> preferredFace and 1
+            autoFocus -> 1
+            else -> 0
+        }
+        val currentIndex = floor(pos.value).toInt() and 1
+        if (currentIndex != targetIndex) {
+            pos.animateTo(
+                floor(pos.value) + 1f,
+                spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+            )
+            pos.snapTo(targetIndex.toFloat())
+        }
     }
 
     val topIndex = floor(pos.value).toInt() and 1
@@ -203,8 +226,9 @@ fun SmartNoticeCard(
                 },
             ) {
                 ModeCard(backdrop, entering, unread, visual, unreadCount, loggedIn,
-                    sessionExpired, lastFetchAt, nextClass, tasks, now, changesCount, active = pull > 0.5f,
-                    onBodyClick, onToggleMode = { advance(scope, pos) }, onOpenCenter)
+                    sessionExpired, lastFetchAt, nextClass, tasks, now, changesCount,
+                    showTeachingFace = showTeachingFace, active = pull > 0.5f,
+                    onBodyClick, onToggleMode = { advance(scope, pos) }, onOpenCenter, onConnectTeaching)
             }
             Box(
                 Modifier.graphicsLayer {
@@ -228,8 +252,9 @@ fun SmartNoticeCard(
                         .background(if (IsDark) NoticeCapsule else NoticeCard),
                 )
                 ModeCard(backdrop, topIndex, unread, visual, unreadCount, loggedIn,
-                    sessionExpired, lastFetchAt, nextClass, tasks, now, changesCount, active = pull < 0.5f,
-                    onBodyClick, onToggleMode = { advance(scope, pos) }, onOpenCenter)
+                    sessionExpired, lastFetchAt, nextClass, tasks, now, changesCount,
+                    showTeachingFace = showTeachingFace, active = pull < 0.5f,
+                    onBodyClick, onToggleMode = { advance(scope, pos) }, onOpenCenter, onConnectTeaching)
             }
         }
     }
@@ -307,12 +332,21 @@ private fun ModeCard(
     tasks: List<TaskItem>,
     now: Long,
     changesCount: Int,
+    showTeachingFace: Boolean,
     active: Boolean,
     onBodyClick: () -> Unit,
     onToggleMode: () -> Unit,
     onOpenCenter: () -> Unit,
+    onConnectTeaching: () -> Unit,
 ) {
-    if (index == 1 && nextClass != null) {
+    if (index == 1 && showTeachingFace) {
+        TeachingLoginMode(
+            backdrop = backdrop,
+            active = active,
+            onBodyClick = onConnectTeaching,
+            onToggleMode = onToggleMode,
+        )
+    } else if (index == 1 && nextClass != null) {
         ClassMode(
             backdrop = backdrop,
             nextClass = nextClass,
@@ -334,6 +368,7 @@ private fun ModeCard(
             now = now,
             changesCount = changesCount,
             nextClass = nextClass,
+            showTeachingFace = showTeachingFace,
             active = active,
             onBodyClick = onBodyClick,
             onToggleMode = onToggleMode,
@@ -468,6 +503,7 @@ private fun NoticeMode(
     tasks: List<TaskItem>,
     now: Long,
     changesCount: Int,
+    showTeachingFace: Boolean,
     active: Boolean,
     onBodyClick: () -> Unit,
     onToggleMode: () -> Unit,
@@ -564,7 +600,9 @@ private fun NoticeMode(
                     // 这种稍长的文案就被截成 `5 项…`。让它先按内容取宽，右侧提示占余量。
                     MetaChip(summary)
                     Spacer(Modifier.weight(1f))
-                    if (nextClass != null) {
+                    if (showTeachingFace) {
+                        SwitchHint("上滑登录教务 ↑", active, onToggleMode)
+                    } else if (nextClass != null) {
                         SwitchHint("上滑看下节课 ↑", active, onToggleMode)
                     } else {
                         Text(
@@ -581,6 +619,76 @@ private fun NoticeMode(
                                 .padding(horizontal = 6.dp, vertical = 3.dp),
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 未登录教务提示面（与下节课视图严格三行等高同构，确保上滑切换无跳动）。
+ */
+@Composable
+private fun TeachingLoginMode(
+    backdrop: Backdrop,
+    active: Boolean,
+    onBodyClick: () -> Unit,
+    onToggleMode: () -> Unit,
+) {
+    GlassModeCard(backdrop = backdrop) {
+        Box(Modifier.fillMaxWidth().then(if (active) Modifier.liquidPress { onBodyClick() } else Modifier)) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 30.dp, top = 12.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                // ── 第一行：教务系统标 + 状态提示（左）｜ 立即登录胶囊（右）
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SmallPill(
+                        text = "教务系统",
+                        fg = ClassAccent,
+                        bg = ClassSoft,
+                        bold = true,
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        "未登录 · 同步后离线可查",
+                        color = ChipNeutralText,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    SmallPill(
+                        text = "去登录 ›",
+                        fg = ClassAccent,
+                        bg = ClassSoft,
+                        bold = true,
+                        round = true,
+                    )
+                }
+
+                // ── 第二行：主引导标题（与通知卡/下节课卡等高）
+                Text(
+                    "登录教务系统，一键同步本学期课表",
+                    color = NoticeInk,
+                    fontSize = 17.sp,
+                    lineHeight = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                // ── 第三行：来源胶囊 + 右侧上滑切学习通提示
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    MetaChip("新余学院手机门户")
+                    Spacer(Modifier.weight(1f))
+                    SwitchHint("上滑看学习通 ↑", active, onToggleMode)
                 }
             }
         }

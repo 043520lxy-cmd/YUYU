@@ -3,7 +3,7 @@ package com.fengkao.timetable.widget.service
 import android.content.Context
 import org.json.JSONObject
 
-enum class WidgetService { WATER, SHOWER }
+enum class WidgetService { SHOWER }
 enum class WidgetOperation { START, STOP, CHECK }
 data class ServiceWidgetBinding(val service: WidgetService, val deviceId: String, val accountPhone: String) {
     internal fun json() = JSONObject().put("service", service.name).put("device", deviceId).put("phone", accountPhone)

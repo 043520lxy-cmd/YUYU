@@ -24,6 +24,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -31,8 +33,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -95,7 +99,16 @@ fun ScheduleGrid(
     // 只由设置决定：勾选“显示周六 / 周日”就恒显示 7 列（即使当周末没课），
     // 避免列数随周次忽宽忽窄、也避免开关看起来“失灵”。
     val shownDays = if (showWeekend) 1..7 else 1..5
-    val maxPeriod = maxOf(8, weekCourses.maxOfOrNull { it.endPeriod } ?: 8)
+    val maxPeriod = if (draft != null) {
+        maxOf(
+            12,
+            periodTimes.size,
+            weekCourses.maxOfOrNull { it.endPeriod } ?: 0,
+            draft.slots.maxOfOrNull { it.end } ?: 0,
+        )
+    } else {
+        maxOf(8, weekCourses.maxOfOrNull { it.endPeriod } ?: 8)
+    }
     val narrow = shownDays.last > 5
     val headerBg = if (IsDark) Color(0xFF1C1C20) else Color.White
     val weekendColor = BrandGreen
@@ -269,12 +282,13 @@ fun ScheduleGrid(
                                     onClick = { onCourseClick(course) },
                                 )
                             }
-                        // 排课草稿：半透明幽灵卡，压在真课程上面才看得见冲突
+                        // 排课草稿：半透明幽灵卡，压在真课程上面才看得见冲突；激活卡附带上下拉伸手柄
                         draft?.slots?.forEachIndexed { index, slot ->
                             if (slot.day != day) return@forEachIndexed
                             val top = ((slot.start - 1) * RowHeight.value).dp + 3.dp
                             val cardHeight =
                                 ((slot.end - slot.start + 1) * RowHeight.value).dp - 6.dp
+                            val isActiveSlot = index == draft.activeIndex
                             GhostCard(
                                 title = draft.label.ifBlank { "新建课程" },
                                 place = draft.place,
@@ -282,7 +296,8 @@ fun ScheduleGrid(
                                 start = slot.start,
                                 end = slot.end,
                                 conflict = index in draft.conflictIndexes,
-                                active = index == draft.activeIndex,
+                                active = isActiveSlot,
+                                dragging = isActiveSlot && draft.isDragging,
                                 narrow = narrow,
                                 modifier = Modifier
                                     .offset(y = top)
@@ -294,66 +309,107 @@ fun ScheduleGrid(
                 }
             }
 
-            // 手势层：整个网格一块画布，按坐标换算成「周几 + 第几节」
+            // 手势层：命中草稿色块/手柄时独占拖拽（移位或拉伸）；命中空白格时轻点移位、滑动自然滚课表
             if (draft != null) {
+                val latestDraft by rememberUpdatedState(draft)
+                val haptic = LocalHapticFeedback.current
                 val density = LocalDensity.current
                 val leftPx = with(density) { LeftColumnWidth.toPx() }
                 val rowPx = with(density) { RowHeight.toPx() }
+                val handleOutsidePx = with(density) { 8.dp.toPx() }
+                val handleInsideMaxPx = with(density) { 18.dp.toPx() }
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .pointerInput(draft, rowPx, leftPx) {
-                            fun hit(pos: Offset): Pair<Int, Int>? {
-                                val x = pos.x - leftPx
-                                if (x < 0f) return null
+                        .pointerInput(rowPx, leftPx, shownDays.last, maxPeriod) {
+                            fun hitClamped(pos: Offset): Pair<Int, Int>? {
                                 val colW = size.width - leftPx
                                 if (colW <= 0f) return null
+                                val x = (pos.x - leftPx).coerceIn(0f, colW - 1f)
                                 val day = (x / (colW / shownDays.count())).toInt() + 1
                                 val period = (pos.y / rowPx).toInt() + 1
                                 return day.coerceIn(shownDays.first, shownDays.last) to
                                     period.coerceIn(1, maxPeriod)
                             }
 
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                val at = hit(down.position) ?: return@awaitEachGesture
-                                // 命中的是不是已有草稿块？靠几何判断，不额外铺热区
-                                val y = down.position.y
-                                val draftHit = draft.slots.indexOfFirst { s ->
-                                    s.day == at.first &&
-                                        y >= ((s.start - 1) * rowPx) && y < (s.end * rowPx)
+                            fun hitStrict(pos: Offset): Pair<Int, Int>? {
+                                if (pos.x < leftPx) return null
+                                return hitClamped(pos)
+                            }
+
+                            fun findDraftHit(d: GridDraft, day: Int, y: Float): Pair<Int, ArrangeDragMode>? {
+                                val orderedIndices = buildList {
+                                    if (d.activeIndex in d.slots.indices) add(d.activeIndex)
+                                    d.slots.indices.forEach { if (it != d.activeIndex) add(it) }
                                 }
-                                val mode = when {
-                                    draftHit < 0 -> ArrangeDragMode.NEW
-                                    y - (draft.slots[draftHit].start - 1) * rowPx < rowPx * 0.45f ->
-                                        ArrangeDragMode.TOP
-                                    (draft.slots[draftHit].end * rowPx) - y < rowPx * 0.45f ->
-                                        ArrangeDragMode.BOTTOM
-                                    else -> ArrangeDragMode.MOVE
-                                }
-                                draft.onGesture(
-                                    GridGesture.Down(
-                                        at.first,
-                                        at.second,
-                                        draftHit.takeIf { it >= 0 },
-                                        mode,
-                                    )
-                                )
-                                var moved = false
-                                drag(down.id) { change ->
-                                    change.consume()
-                                    hit(change.position)?.let {
-                                        moved = true
-                                        draft.onGesture(GridGesture.Drag(it.first, it.second))
+                                for (idx in orderedIndices) {
+                                    val s = d.slots[idx]
+                                    if (s.day != day) continue
+                                    val top = (s.start - 1) * rowPx
+                                    val bottom = s.end * rowPx
+                                    val height = (bottom - top).coerceAtLeast(rowPx)
+                                    val inside = minOf(handleInsideMaxPx, height * 0.28f)
+                                    val outside = if (idx == d.activeIndex) handleOutsidePx else 0f
+                                    if (y in (top - outside)..(bottom + outside)) {
+                                        val mode = when {
+                                            y <= top + inside -> ArrangeDragMode.TOP
+                                            y >= bottom - inside -> ArrangeDragMode.BOTTOM
+                                            else -> ArrangeDragMode.MOVE
+                                        }
+                                        return idx to mode
                                     }
                                 }
-                                if (!moved) {
-                                    // 只是点了一下空白格：按一下的范围当两节连堂
-                                    draft.onGesture(
-                                        GridGesture.Drag(at.first, (at.second + 1).coerceAtMost(maxPeriod))
-                                    )
+                                return null
+                            }
+
+                            awaitEachGesture {
+                                val d0 = latestDraft ?: return@awaitEachGesture
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val at = hitStrict(down.position) ?: return@awaitEachGesture
+                                val hitResult = findDraftHit(d0, at.first, down.position.y)
+
+                                if (hitResult != null) {
+                                    // 命中草稿色块或拉伸手柄：独占拖拽手势，父级 verticalScroll 不抢事件
+                                    down.consume()
+                                    val (hitIdx, mode) = hitResult
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    d0.onGesture(GridGesture.DragStart(hitIdx, at.first, at.second, mode))
+                                    var lastCell = at
+                                    try {
+                                        drag(down.id) { change ->
+                                            change.consume()
+                                            val curDraft = latestDraft ?: return@drag
+                                            val cell = hitClamped(change.position) ?: return@drag
+                                            if (cell != lastCell) {
+                                                lastCell = cell
+                                                if (curDraft.onGesture(GridGesture.DragMove(cell.first, cell.second))) {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                }
+                                            }
+                                        }
+                                    } finally {
+                                        latestDraft?.onGesture(GridGesture.DragEnd)
+                                    }
+                                } else {
+                                    // 命中空白格：不拦截上下滚动；仅在未超过 touchSlop 轻点抬手时把当前块移过去
+                                    val slop = viewConfiguration.touchSlop
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (change.isConsumed) break
+                                        if ((change.position - down.position).getDistance() > slop) break
+                                        if (!change.pressed) {
+                                            change.consume()
+                                            val curDraft = latestDraft
+                                            if (curDraft != null &&
+                                                curDraft.onGesture(GridGesture.TapBlank(at.first, at.second))
+                                            ) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                            break
+                                        }
+                                    }
                                 }
-                                draft.onGesture(GridGesture.Up)
                             }
                         }
                 )
@@ -362,7 +418,7 @@ fun ScheduleGrid(
     }
 }
 
-/** 排课草稿卡：半透明底 + 虚线感描边，与真课程明显区分；撞课转红 */
+/** 排课草稿卡：半透明底 + 明确上下拉伸手柄，与真课程明显区分；撞课转红 */
 @Composable
 private fun GhostCard(
     title: String,
@@ -372,58 +428,98 @@ private fun GhostCard(
     end: Int,
     conflict: Boolean,
     active: Boolean,
+    dragging: Boolean,
     narrow: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val base = if (conflict) Color(0xFFFFE4E6) else BrandGreen
     val ink = if (conflict) Color(0xFFBE123C) else BrandGreen
-    Column(
-        modifier
+    val span = (end - start + 1).coerceAtLeast(1)
+    val fillAlpha = when {
+        conflict -> 0.94f
+        dragging -> 0.24f
+        active -> 0.16f
+        else -> 0.11f
+    }
+    Box(
+        modifier = modifier
             .fillMaxWidth()
-            .alpha(if (active) 0.96f else 0.80f)
-            .clip(RoundedCornerShape(5.dp))
-            .background(base.copy(alpha = if (conflict) 0.92f else 0.14f))
-            .border(
-                width = if (active) 1.5.dp else 1.dp,
-                color = ink.copy(alpha = if (active) 0.95f else 0.45f),
-                shape = RoundedCornerShape(5.dp),
-            )
-            .padding(horizontal = 2.dp, vertical = 3.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+            .then(if (dragging) Modifier.shadow(6.dp, RoundedCornerShape(6.dp), clip = false) else Modifier),
     ) {
-        Text(
-            if (conflict) "⚠ 撞课" else title,
-            fontSize = if (narrow) 9.sp else 10.5.sp,
-            lineHeight = if (narrow) 11.sp else 12.5.sp,
-            fontWeight = FontWeight.Bold,
-            color = ink,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-        )
-        Text(
-            "周${DAY_CHARS[(day - 1).coerceIn(0, 6)]} $start-${end}节",
-            fontSize = 8.sp,
-            lineHeight = 10.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = ink.copy(alpha = 0.85f),
-            maxLines = 1,
-        )
-        Spacer(Modifier.weight(1f))
-        if (place.isNotBlank()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .alpha(if (active) 0.98f else 0.78f)
+                .clip(RoundedCornerShape(6.dp))
+                .background(base.copy(alpha = fillAlpha))
+                .border(
+                    width = if (dragging) 2.dp else if (active) 1.5.dp else 1.dp,
+                    color = ink.copy(alpha = if (active) 0.95f else 0.45f),
+                    shape = RoundedCornerShape(6.dp),
+                )
+                .padding(horizontal = 2.dp, vertical = if (active) 6.dp else 3.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
             Text(
-                place,
+                if (conflict) "⚠ 撞课" else title,
+                fontSize = if (narrow) 9.sp else 10.5.sp,
+                lineHeight = if (narrow) 11.sp else 12.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = ink,
+                maxLines = if (span == 1) 1 else 2,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                if (start == end) "第${start}节" else "$start-${end}节(${span}节)",
                 fontSize = 8.sp,
                 lineHeight = 10.sp,
-                color = ink.copy(alpha = 0.8f),
+                fontWeight = FontWeight.SemiBold,
+                color = ink.copy(alpha = 0.88f),
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(3.dp))
-                    .background(Color.White.copy(alpha = 0.55f))
-                    .padding(horizontal = 2.dp, vertical = 1.dp),
-                textAlign = TextAlign.Center,
+            )
+            if (span >= 2) {
+                Spacer(Modifier.weight(1f))
+                if (place.isNotBlank()) {
+                    Text(
+                        place,
+                        fontSize = 8.sp,
+                        lineHeight = 10.sp,
+                        color = ink.copy(alpha = 0.82f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(Color.White.copy(alpha = 0.58f))
+                            .padding(horizontal = 2.dp, vertical = 1.dp),
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+
+        // 激活色块的上下可见拉伸手柄：拉动即可精确调整起止节次（如 2 节拉成 4 节连堂）
+        if (active) {
+            Box(
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .offset(y = (-2).dp)
+                    .width(24.dp)
+                    .height(5.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+                    .border(1.5.dp, ink, CircleShape),
+            )
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .offset(y = 2.dp)
+                    .width(24.dp)
+                    .height(5.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+                    .border(1.5.dp, ink, CircleShape),
             )
         }
     }

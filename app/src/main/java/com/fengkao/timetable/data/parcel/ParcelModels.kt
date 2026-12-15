@@ -135,8 +135,6 @@ enum class IdentityPlatform(
 data class IdentityCodePrefs(
     val orderedIds: List<String> = IdentityPlatform.entries.map { it.id },
     val hiddenIds: Set<String> = emptySet(),
-    val pddWebRiskAcknowledged: Boolean = false,
-    val pddUseEmbeddedWeb: Boolean = false,
     val autoBrighten: Boolean = true,
     val directJumpApp: Boolean = false,
 ) {

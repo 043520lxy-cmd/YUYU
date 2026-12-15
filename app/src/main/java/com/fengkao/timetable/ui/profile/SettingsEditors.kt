@@ -58,6 +58,48 @@ internal fun ProfileEditors(editor: String?, settings: AppSettings, start: Local
             }
         }, confirmButton = { TextButton(onClick = dismiss) { Text("关闭") } }, containerColor = CardWhite)
     }
+    if (editor == "api_base" && com.fengkao.timetable.BuildConfig.DEBUG) {
+        val defaultBase = com.fengkao.timetable.data.update.AppBackendConfig.normalizeApiBase(com.fengkao.timetable.BuildConfig.APP_API_BASE)
+        var value by rememberSaveable { mutableStateOf(settings.debugApiBaseOverride.ifBlank { defaultBase }) }
+        var error by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = dismiss,
+            title = { Text("联调接口基址（仅 Debug）") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = value,
+                        onValueChange = { value = it; error = false },
+                        singleLine = true,
+                        label = { Text("http(s)://...") },
+                        isError = error,
+                        supportingText = {
+                            if (error) Text("请输入以 http:// 或 https:// 开头的有效地址")
+                            else Text("默认：$defaultBase")
+                        },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val trimmed = value.trim().trimEnd('/')
+                    if (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) {
+                        model.setDebugApiBaseOverride(if (trimmed == defaultBase) "" else trimmed)
+                        dismiss()
+                    } else {
+                        error = true
+                    }
+                }) { Text("保存", color = BrandGreen) }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { model.setDebugApiBaseOverride(""); dismiss() }) { Text("恢复默认") }
+                    TextButton(onClick = dismiss) { Text("取消") }
+                }
+            },
+            containerColor = CardWhite,
+        )
+    }
 
 }
 

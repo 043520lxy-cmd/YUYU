@@ -46,10 +46,8 @@ object KlcxkjCrypto {
         if (cipher.isBlank()) return null
         return try {
             val decoded = base64Decode(cipher)
-            // native 行为：长度不是 16 倍数时解密直接失败，去填充作用在密文上。
-            val decrypted = if (decoded.size % 16 == 0 && decoded.isNotEmpty()) {
-                aesEcbDecrypt(decoded) ?: decoded
-            } else decoded
+            if (decoded.isEmpty() || decoded.size % 16 != 0) return null
+            val decrypted = aesEcbDecrypt(decoded) ?: return null
             stripPaddingToText(decrypted).takeIf { it.isNotEmpty() }
         } catch (t: Throwable) {
             BleLog.e("AES 解密失败", t)
@@ -70,26 +68,28 @@ object KlcxkjCrypto {
     }
 
     /**
-     * 去填充 + 转文本（对齐 native decryptByAES 语义）：
-     * - 末字节 last 满足 1..n 时校验末尾 last 字节是否都等于 last（PKCS#7），
-     *   不满足返回空串，满足则去掉；last==0 或 >n 视为无填充；
-     * - 最后按 C 字符串截断（到第一个 0x00）。
+     * AES-128 块长固定 16 字节，因此 PKCS#7 填充值严格落在 1..16（不能是 1..n，
+     * 否则 48 字节无填充 ASCII `'0'`(0x30=48) 会误判成非法填充导致结算失败）。
      */
     private fun stripPaddingToText(decrypted: ByteArray): String {
         val n = decrypted.size
         if (n == 0) return ""
         val last = decrypted[n - 1].toInt() and 0xFF
-        var effective = decrypted
-        if (last in 1..n) {
+        var end = n
+        if (last in 1..16 && last <= n) {
             val start = n - last
             for (i in n - 1 downTo start) {
                 if ((decrypted[i].toInt() and 0xFF) != last) return ""
             }
-            effective = decrypted.copyOf(n - last)
+            end = start
         }
-        val zeroIndex = effective.indexOfFirst { it.toInt() == 0 }
-        val end = if (zeroIndex >= 0) zeroIndex else effective.size
-        return String(effective, 0, end, Charsets.UTF_8)
+        for (i in 0 until end) {
+            if (decrypted[i].toInt() == 0) {
+                end = i
+                break
+            }
+        }
+        return if (end == 0) "" else String(decrypted, 0, end, Charsets.UTF_8)
     }
 
     // ── Base64（对齐 native 所用公开实现：标准字母表、'=' 填充、遇 '=' 或非法字符停止） ──

@@ -47,14 +47,13 @@ object NoteReminders {
             .filter { !it.done && it.remindAt != null && it.remindAt > now }
             .minByOrNull { it.remindAt ?: Long.MAX_VALUE } ?: return
         val target = next.remindAt ?: return
-        runCatching {
-            val exact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
-            if (exact) {
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, target, pi)
-            } else {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, target, pi)
-            }
-        }
+        BackgroundHealth.scheduleWakeAlarm(
+            context = app,
+            triggerAtMillis = target,
+            operation = pi,
+            showIntent = showNotesIntent(app, next.course),
+            preferAlarmClock = true,
+        )
     }
 
     fun cancel(context: Context) {
@@ -135,6 +134,22 @@ object NoteReminders {
                 .setAction(NoteReminderReceiver.ACTION_TICK),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+
+    private fun showNotesIntent(context: Context, course: String): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            action = ACTION_OPEN_NOTES
+            putExtra(EXTRA_COURSE, course)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        return PendingIntent.getActivity(
+            context,
+            RC_NOTIFY,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
 }
 
 /** 闹钟到点：先发现在该提醒的笔记，再把下一条排上。 */

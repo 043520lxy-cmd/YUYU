@@ -42,6 +42,18 @@ class ScheduleCache(directory: File) {
         read(File(terms, "${term.xnm}_${term.term}.json"))
             ?: load()?.takeIf { it.xnm == term.xnm && it.term == term.term }
 
+    /**
+     * 冷启动快速加载：优先直读「当前日历学期文件」与「最新单文件缓存」，避免扫描全部历史学期目录。
+     */
+    @Synchronized fun loadBestForBoot(calendarTerm: TermSpec): CachedSchedule? {
+        val current = read(File(terms, "${calendarTerm.xnm}_${calendarTerm.term}.json"))
+            ?.takeIf { it.courses.isNotEmpty() }
+        val latest = read(file)
+        val fastPick = listOfNotNull(current, latest)
+            .maxWithOrNull(compareBy { TermSpec(it.xnm, it.term).rank })
+        return fastPick ?: load()
+    }
+
     private fun read(target: File): CachedSchedule? = runCatching {
         if (!target.exists()) null else json.decodeFromString(CachedSchedule.serializer(), target.readText())
     }.getOrNull()

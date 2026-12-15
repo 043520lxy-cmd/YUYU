@@ -48,7 +48,7 @@ object WidgetAlarm {
         PendingIntent.getBroadcast(
             context,
             RC_TICK,
-            Intent(context, Widget2x2Provider::class.java).setAction(ACTION_TICK),
+            Intent(context, WidgetActionReceiver::class.java).setAction(ACTION_TICK),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 }

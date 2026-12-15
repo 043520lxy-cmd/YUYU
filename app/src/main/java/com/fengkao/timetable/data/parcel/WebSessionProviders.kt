@@ -56,6 +56,7 @@ enum class EcommerceSessionPlatform(
             "m.taobao.com",
             "h5.m.taobao.com",
             "main.m.taobao.com",
+            "pages-fast.m.taobao.com",
             "login.m.taobao.com",
             "passport.taobao.com",
             "havanalogin.taobao.com",
@@ -424,8 +425,10 @@ class TaobaoSessionProvider(
     private val ssrBaseUrl: String = if (apiBaseUrl == DEFAULT_TAOBAO_API_BASE) DEFAULT_TAOBAO_SSR_BASE else apiBaseUrl,
     private val cainiaoApiBaseUrl: String = if (apiBaseUrl == DEFAULT_TAOBAO_API_BASE) DEFAULT_CAINIAO_API_BASE else apiBaseUrl,
     private val allowLoopbackForTest: Boolean = false,
-    private val baseClient: OkHttpClient = defaultEcommerceClient(),
+    private val baseClient: OkHttpClient? = null,
 ) : ParcelSyncProvider {
+
+    private val httpClient: OkHttpClient by lazy { baseClient ?: defaultEcommerceClient() }
 
     override val source: ParcelSource = ParcelSource.TAOBAO
     override val displayName: String = "淘宝/菜鸟会话"
@@ -438,7 +441,7 @@ class TaobaoSessionProvider(
             ?: return@withContext ProviderSyncResult.NeedLogin("淘宝会话未登录或已失效")
 
         // MTOP 接口严禁挂 OkHttp CookieJar（双 _m_h5_tk 会被服务端判为游客），改用显式单值 Cookie 头
-        val rawClient = baseClient.newBuilder()
+        val rawClient = httpClient.newBuilder()
             .followRedirects(false)
             .build()
         val cookieMap = LinkedHashMap(jar.cookieMap())

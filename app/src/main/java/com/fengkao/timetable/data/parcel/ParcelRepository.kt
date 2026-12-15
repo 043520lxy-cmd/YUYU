@@ -30,8 +30,14 @@ data class ParcelBatchSyncReport(
 class ParcelRepository(
     val store: ParcelStore,
     initialProviders: List<ParcelSyncProvider> = emptyList(),
+    private val onParcelsChanged: (() -> Unit)? = null,
 ) {
     constructor(context: Context) : this(ParcelStore(context))
+
+    private suspend fun persistParcels(records: List<ParcelRecord>) {
+        store.saveParcels(records)
+        onParcelsChanged?.invoke()
+    }
 
     private val providers = CopyOnWriteArrayList(initialProviders)
     private val writeMutex = Mutex()
@@ -58,8 +64,12 @@ class ParcelRepository(
      */
     suspend fun syncAll(nowMillis: Long = System.currentTimeMillis()): ParcelBatchSyncReport =
         withContext(Dispatchers.IO) {
-            val activeProviders = providers.filter { provider ->
-                runCatching { provider.isConfigured() }.getOrDefault(false)
+            val activeProviders = supervisorScope {
+                providers.map { provider ->
+                    async {
+                        if (runCatching { provider.isConfigured() }.getOrDefault(false)) provider else null
+                    }
+                }.awaitAll().filterNotNull()
             }
             if (activeProviders.isEmpty()) {
                 return@withContext ParcelBatchSyncReport(
@@ -195,7 +205,7 @@ class ParcelRepository(
                     } ?: 0
 
                     if (filteredIncoming.isNotEmpty() || merged != rawExisting) {
-                        store.saveParcels(merged)
+                        persistParcels(merged)
                     }
 
                     val finalLogs = logs.map { log ->
@@ -248,7 +258,7 @@ class ParcelRepository(
                 stationAliases = aliases,
                 manualPickups = manualMarks,
             )
-            store.saveParcels(nextList)
+            persistParcels(nextList)
             mergedTarget
         }
     }
@@ -271,7 +281,7 @@ class ParcelRepository(
                     updatedAt = maxOf(target.updatedAt, nowMillis),
                 )
                 current[index] = updated
-                store.saveParcels(current)
+                persistParcels(current)
                 store.recordManualPickup(buildManualPickupMark(updated, aliases, nowMillis))
                 true
             }
@@ -298,7 +308,7 @@ class ParcelRepository(
                     manualPickedUp = false,
                     updatedAt = maxOf(target.updatedAt, nowMillis),
                 )
-                store.saveParcels(current)
+                persistParcels(current)
                 store.removeManualPickup(
                     recordId = target.id,
                     trackingNo = target.trackingNo,
@@ -313,7 +323,7 @@ class ParcelRepository(
             val current = store.parcels()
             val target = current.firstOrNull { it.id == recordId } ?: return@withLock false
             val next = current.filterNot { it.id == recordId }
-            store.saveParcels(next)
+            persistParcels(next)
             // 已取件记录被手动删除后写入防复活标记，避免外部源再次同步把它重新灌回列表
             if (target.status == ParcelStatus.PICKED_UP) {
                 val aliases = store.stationAliases()
@@ -332,7 +342,7 @@ class ParcelRepository(
             val pickedUp = current.filter { it.status == ParcelStatus.PICKED_UP }
             if (pickedUp.isEmpty()) return@withLock 0
             val next = current.filterNot { it.status == ParcelStatus.PICKED_UP }
-            store.saveParcels(next)
+            persistParcels(next)
             val aliases = store.stationAliases()
             val now = System.currentTimeMillis()
             for (rec in pickedUp) {

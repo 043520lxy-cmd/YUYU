@@ -21,8 +21,20 @@ class BleProtocolTest {
     }
 
     @Test fun rateSignatureUsesDeviceRandomInLowercase() {
-        assertEquals("fbfc09eda7024f753917e058194626be",
+        assertEquals("4533c63501198c2b8f32885350b29a7a",
             BleSignBuilder.signRateOrder("session", "13800138000", "123", "0", "A1B2C3D4"))
         assertEquals("2001", BleSignBuilder.macType(0x20, 0x01))
+    }
+
+    @Test fun wireFrameHelpersHandleRawFramesAndCrLf() {
+        val wire = BleFrame.cmdToWire(BleController.CMD_COLLECT, byteArrayOf(0))
+        assertTrue(BleFrame.isWireFrame(wire))
+        assertEquals("#600004808500000516", BleFrame.wireFrameText(wire))
+        assertEquals("#600004808500000516".lowercase(), BleFrame.frameTextForPayload(BleController.CMD_COLLECT, byteArrayOf(0)))
+
+        val crlfWithPrefix = "noise#600004808500000516\r\n".toByteArray(Charsets.US_ASCII)
+        assertEquals("#600004808500000516", BleFrame.wireFrameText(crlfWithPrefix))
+        assertNotNull(BleFrame.parseWire(crlfWithPrefix))
+        assertFalse(BleFrame.isWireFrame(byteArrayOf(0x01, 0x02, 0x03)))
     }
 }

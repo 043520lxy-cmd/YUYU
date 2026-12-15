@@ -102,10 +102,13 @@ class XiaomiExpressProvider(
     private val assistantBase: String = DEFAULT_EXPRESS_API_BASE,
     private val stsBase: String = DEFAULT_STS_BASE,
     private val sid: String = DEFAULT_SID,
-    private val client: OkHttpClient = defaultShortClient(),
-    private val longPollClient: OkHttpClient = defaultLongPollClient(),
+    private val client: OkHttpClient? = null,
+    private val longPollClient: OkHttpClient? = null,
     private val nowProvider: () -> Long = System::currentTimeMillis,
 ) : ParcelSyncProvider {
+
+    private val httpClient: OkHttpClient by lazy { client ?: defaultShortClient() }
+    private val longPollHttpClient: OkHttpClient by lazy { longPollClient ?: defaultLongPollClient() }
 
     override val source: ParcelSource = ParcelSource.XIAOMI
     override val displayName: String = "小米智能助理"
@@ -147,7 +150,7 @@ class XiaomiExpressProvider(
                 .get()
                 .build()
 
-            val bodyText = client.newCall(request).execute().use { resp ->
+            val bodyText = httpClient.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     throw IOException("获取小米登录二维码失败（HTTP ${resp.code}）")
                 }
@@ -173,7 +176,7 @@ class XiaomiExpressProvider(
             // 尝试预取官方二维码图片字节；即便失败，UI 层也可直接用 ZXing 对 loginUrl 本地编码渲染
             val qrBytes = runCatching {
                 val imgReq = Request.Builder().url(qrUrl).header("User-Agent", USER_AGENT).get().build()
-                client.newCall(imgReq).execute().use { r ->
+                httpClient.newCall(imgReq).execute().use { r ->
                     if (r.isSuccessful) r.body?.bytes() else null
                 }
             }.getOrNull()
@@ -202,7 +205,7 @@ class XiaomiExpressProvider(
                     .get()
                     .build()
 
-                val bodyText = longPollClient.newCall(request).execute().use { resp ->
+                val bodyText = longPollHttpClient.newCall(request).execute().use { resp ->
                     if (resp.code == 408 || resp.code == 504) {
                         return@withContext XiaomiQrPollState.Waiting
                     }
@@ -285,7 +288,7 @@ class XiaomiExpressProvider(
         val finalLocation = appendClientSignIfNeeded(rawLocation, nonce, ssecurity)
         val callbackCookies = LinkedHashMap<String, String>()
 
-        val noRedirectClient = client.newBuilder()
+        val noRedirectClient = httpClient.newBuilder()
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
@@ -674,7 +677,7 @@ class XiaomiExpressProvider(
             .post(encryptedBody.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        val rawRespText = client.newCall(req).execute().use { resp ->
+        val rawRespText = httpClient.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (resp.code == 401 || resp.code == 403) {
                 throw XiaomiAuthExpiredException("小米账号登录已过期，请重新登录")
@@ -853,7 +856,7 @@ class XiaomiExpressProvider(
                 .header("Cookie", "userId=${old.userId}; passToken=${old.passToken}; deviceId=${old.deviceId}")
                 .get()
                 .build()
-            val text = client.newCall(req).execute().use { resp ->
+            val text = httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use ""
                 resp.body?.string().orEmpty()
             }
